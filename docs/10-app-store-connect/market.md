@@ -1,3 +1,5 @@
+> Historical planning copy. This file contains superseded backend, credential and OS-version descriptions and must not be reused as current App Store metadata. Current live metadata was read back from ASC on 2026-10-20; the supported implementation is documented in README.md and demo-review-notes.md. No hosted listing is changed by this notice.
+
 # Claudex
 
 **Local API Gateway for Claude Code CLI**
