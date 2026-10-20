@@ -4,13 +4,14 @@ import Foundation
 /// Never emits request/response text, header values, tool inputs or error descriptions.
 enum ClassifierDiagnostics {
     @TaskLocal static var requestID: String?
+    @TaskLocal static var logger: TraceLogger = .shared
 
     static func log(_ fields: JSONObject) async {
         guard let requestID else { return }
         var event = fields
         event["stage"] = .string("classifier_diagnostic")
         event["diagnostic_id"] = .string(requestID)
-        await TraceLogger.shared.log(event)
+        await logger.log(event)
     }
 
     static func effortResolution(requested: String?, route: ModelRoute, follow: Bool, pinned: Bool) async {
@@ -138,6 +139,7 @@ enum ClassifierDiagnostics {
 
     static func observe(_ request: HTTPRequest, handler: () async -> HTTPResponse) async -> HTTPResponse {
         let id = UUID().uuidString
+        let requestLogger = logger
         return await $requestID.withValue(id) {
             await log(ingress(request))
             let response = await handler()
@@ -145,6 +147,7 @@ enum ClassifierDiagnostics {
             guard case .stream(let producer) = response.body else { return response }
             return HTTPResponse(statusCode: response.statusCode, reasonPhrase: response.reasonPhrase,
                 headers: response.headers, release: response.release, stream: { writer in
+                    try await $logger.withValue(requestLogger) {
                     try await $requestID.withValue(id) {
                         let observer = DiagnosticBodyWriter(base: writer)
                         do {
@@ -157,6 +160,7 @@ enum ClassifierDiagnostics {
                             await log(fields)
                             throw error
                         }
+                    }
                     }
                 })
         }

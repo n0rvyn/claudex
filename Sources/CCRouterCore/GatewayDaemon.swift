@@ -2,13 +2,20 @@ import Foundation
 
 public actor GatewayDaemon {
     private let configuration: RouterConfiguration
+    private let traceLogger: TraceLogger
     private let bridge: SIWCBridge
     private var server: LocalHTTPServer?
     private var startedAt: Date?
 
-    public init(configuration: RouterConfiguration = RouterConfiguration(), auth: any SubscriptionSessionProviding = SIWCAuth.shared) {
+    public init(configuration: RouterConfiguration = RouterConfiguration(), auth: any SubscriptionSessionProviding = SIWCAuth.shared, demo: Bool = false) {
         self.configuration = configuration
-        self.bridge = SIWCBridge(configuration: configuration, auth: auth, replayStore: SIWCReplayStore(directory: URL(fileURLWithPath: configuration.configurationPath).deletingLastPathComponent().appendingPathComponent("Replay")))
+        self.traceLogger = demo ? TraceLogger(fileURL: URL(fileURLWithPath: configuration.configurationPath).deletingLastPathComponent().appendingPathComponent("demo-trace.jsonl")) : .shared
+        let replay = SIWCReplayStore(directory: URL(fileURLWithPath: configuration.configurationPath).deletingLastPathComponent().appendingPathComponent("Replay"))
+        if demo {
+            self.bridge = SIWCBridge(configuration: configuration, auth: DemoGatewaySession(), client: DemoResponsesClient(), replayStore: replay, simulation: true, catalogProvider: { _ in DemoGateway.catalog() })
+        } else {
+            self.bridge = SIWCBridge(configuration: configuration, auth: auth, replayStore: replay)
+        }
     }
 
     public func start() throws {
@@ -18,8 +25,11 @@ public actor GatewayDaemon {
         guard server == nil else { return }
 
         let bridge = self.bridge
+        let traceLogger = self.traceLogger
         let server = LocalHTTPServer(configuration: configuration) { [configuration] request in
-            await GatewayDaemon.route(request: request, configuration: configuration, bridge: bridge)
+            await ClassifierDiagnostics.$logger.withValue(traceLogger) {
+                await GatewayDaemon.route(request: request, configuration: configuration, bridge: bridge)
+            }
         }
         try server.start()
         self.server = server
@@ -34,8 +44,8 @@ public actor GatewayDaemon {
 
     public func snapshot() async -> DoctorSnapshot {
         let auth = await bridge.doctorStatus()
-        let tracePath = await TraceLogger.shared.path
-        let traceSnapshot = await TraceLogger.shared.diagnosticSnapshot(tailLimit: 8, diagnosticLimit: 64)
+        let tracePath = await traceLogger.path
+        let traceSnapshot = await traceLogger.diagnosticSnapshot(tailLimit: 8, diagnosticLimit: 64)
         let recentTraceLines = traceSnapshot.lines
         let traceDiagnostics = traceSnapshot.diagnostics
         var snapshot = DoctorSnapshot(
@@ -125,7 +135,7 @@ public actor GatewayDaemon {
         let provided = LocalGatewayAuthorization.providedToken(from: request.headers)
         guard provided != configuration.gatewayAuthToken else { return nil }
 
-        await TraceLogger.shared.log(
+        await ClassifierDiagnostics.logger.log(
             JSONObject.from([
                 "stage": .string("local_auth_reject"),
                 "path": .string(request.path),

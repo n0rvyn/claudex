@@ -9,6 +9,7 @@ struct DoctorSettingsView: View {
     @ObservedObject var model: AppModel
     var body: some View {
         VStack(spacing: 0) {
+            if model.demoMode { DemoBanner(model: model) }
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 5) {
                     Label("Claudex", systemImage: "terminal.fill").font(MBFont.title).padding(.bottom, 20)
@@ -150,6 +151,8 @@ private struct GeneralSettingsTab: View {
                 }
             }
 
+            .disabled(model.demoMode)
+
             MBSection(title: "Startup") {
                 MBField(
                     label: "Launch at login",
@@ -164,6 +167,8 @@ private struct GeneralSettingsTab: View {
                 }
                 launchAtLoginStatusView
             }
+
+            .disabled(model.demoMode)
 
             MBSection(title: "Storage") {
                 MBField(
@@ -410,7 +415,7 @@ private struct GatewaySettingsTab: View {
                         }
                         Button(action: { model.regenerateGatewayToken() }) {
                             Label("Regenerate", systemImage: "arrow.clockwise")
-                        }
+                        }.disabled(model.demoMode)
                     }
                 }
                 MBField(label: "State") {
@@ -445,7 +450,7 @@ private struct ClaudeCodeSettingsTab: View {
     var body: some View {
         SettingsShell {
             Text("Connect Claude Code").font(MBFont.title).padding(.bottom, 6)
-            Text("Copy the exports into your terminal, then launch Claude Code.").foregroundStyle(MBColor.inkDim).padding(.bottom, 20)
+            Text(model.demoMode ? "Use Run sample request above, or optionally connect Claude Code to the demo gateway. Responses are simulated." : "Copy the exports into your terminal, then launch Claude Code.").foregroundStyle(MBColor.inkDim).padding(.bottom, 20)
             MBSection(title: "Connection exports") {
                 MBField(
                     label: "CLI snippet",
@@ -481,7 +486,7 @@ private struct ClaudeCodeSettingsTab: View {
             DisclosureGroup("Optional connection check") {
                 MBField(
                     label: "Optional manual check",
-                    help: "Running this command consumes plan usage. Full Claude Code sessions have not yet been validated.",
+                    help: model.demoMode ? "Demo returns a fixed simulated response; no plan usage or live AI inference. Full coding workflows are not simulated." : "Running this command consumes plan usage. Full Claude Code sessions have not yet been validated.",
                     stacked: true
                 ) {
                     MBReadOnlyField(value: model.connectionCheckCommand)
@@ -539,11 +544,11 @@ private struct UpstreamSettingsTab: View {
         ScrollViewReader { proxy in
         SettingsShell {
             Text("Account & model").font(MBFont.title).padding(.bottom, 6)
-            Text("Connect ChatGPT, map Claude models, then start the gateway.")
+            Text(model.demoMode ? "Explore sample mappings, start the gateway, and run a simulated request." : "Connect ChatGPT, map Claude models, then start the gateway.")
                 .foregroundStyle(MBColor.inkDim).padding(.bottom, 22)
             MBSection(title: "1. Connect ChatGPT") {
                 VStack(alignment: .leading, spacing: 10) {
-                    ForEach(model.chatGPTAccounts) { account in
+                    ForEach(model.demoMode ? [] : model.chatGPTAccounts) { account in
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "person.crop.circle").foregroundStyle(MBColor.inkDim)
                             VStack(alignment: .leading, spacing: 3) {
@@ -555,12 +560,18 @@ private struct UpstreamSettingsTab: View {
                             if account.authorized { Button("Sign out") { model.signOutChatGPT(account.id) } }
                         }
                     }
-                    if model.isSigningIn {
+                    if model.demoMode {
+                        Text("Demo uses isolated sample models. Exit Demo to connect a real account.")
+                    } else if model.isSigningIn {
                         HStack { ProgressView().controlSize(.small); Text("Finish connecting in your browser"); Button("Cancel") { model.cancelChatGPTSignIn() } }
                         Text("You can cancel and try again without changing your routing.").font(MBFont.caption).foregroundStyle(MBColor.inkDim)
                     } else {
-                        Button(model.chatGPTAccounts.contains(where: { $0.authorized }) ? "Connect another account" : "Connect ChatGPT") { model.beginChatGPTSignIn() }
-                            .buttonStyle(.bordered)
+                        HStack {
+                            Button(model.chatGPTAccounts.contains(where: { $0.authorized }) ? "Connect another account" : "Connect ChatGPT") { model.beginChatGPTSignIn() }
+                                .buttonStyle(.bordered)
+                            Button("Try Demo") { model.switchSession?() }.buttonStyle(.bordered)
+                        }
+                        Text("Demo needs no account and uses clearly labelled simulated responses.").font(MBFont.caption)
                     }
                     if let error = model.signInError { Text(error).foregroundStyle(MBColor.faultInk).textSelection(.enabled) }
                 }.padding(.vertical, 12)
@@ -613,7 +624,7 @@ private struct UpstreamSettingsTab: View {
             }
             if model.statusText.hasPrefix("Failed") { Text(model.statusText).foregroundStyle(MBColor.faultInk).padding(.bottom, 12) }
             if model.showConnectionInstructions && model.daemonIsRunning {
-                Text("Paste the connection exports into your terminal, then launch Claude Code. Requests use your ChatGPT plan.").font(MBFont.caption)
+                Text(model.demoMode ? "Demo requests return simulated responses without using a ChatGPT plan." : "Paste the connection exports into your terminal, then launch Claude Code. Requests use your ChatGPT plan.").font(MBFont.caption)
                 HStack { Button("Copy connection exports") { model.copyEnvSnippet() }; Button("Done") { model.showConnectionInstructions = false } }.padding(.vertical, 10)
             }
             SelectedModelHints(model: model)

@@ -6,6 +6,7 @@ import CryptoKit
 public actor SIWCBridge {
     public typealias CatalogProvider = @Sendable (String) async throws -> SIWCModelCatalogSnapshot
     private let catalogProvider: CatalogProvider
+    private let simulation: Bool
     private var routing: ModelRoutingTable
     private var configuredAdvisorRoute: ModelRoute
     private let auth: any SubscriptionSessionProviding
@@ -18,8 +19,10 @@ public actor SIWCBridge {
     public init(configuration: RouterConfiguration, auth: any SubscriptionSessionProviding = SIWCAuth.shared,
                 client: any ResponsesStreamingClient = ResponsesClient(endpoint: URL(string: "https://api.openai.com/v1/responses")!),
                 counter: any AnthropicInputTokenCounting = AnthropicInputTokenCounter(), replayStore: SIWCReplayStore = SIWCReplayStore(),
+                simulation: Bool = false,
                 catalogProvider: @escaping CatalogProvider = { try await SIWCModelCatalog().runtimeSnapshot(accountID: $0) }) {
         self.catalogProvider = catalogProvider
+        self.simulation = simulation
         let traffic = SIWCTraffic(directory: replayStore.directory)
         self.traffic = traffic
         self.client = TrafficResponsesClient(base: client, traffic: traffic, role: "executor")
@@ -38,7 +41,7 @@ public actor SIWCBridge {
     public func doctorStatus() async -> BridgeDoctorStatus {
         do {
             _ = try await auth.loadCurrent()
-            return BridgeDoctorStatus(authState: .ready, chatGPTAuthenticated: true, accountIDSuffix: nil,
+            return BridgeDoctorStatus(authState: .ready, chatGPTAuthenticated: !simulation, accountIDSuffix: nil,
                 authError: nil, lastRefresh: nil, hasRefreshToken: false, accessTokenPreview: nil)
         } catch {
             return BridgeDoctorStatus(authState: .authorizationRequired, chatGPTAuthenticated: false,
@@ -75,7 +78,7 @@ public actor SIWCBridge {
         await traffic.gatewayRequest(id: observationID)
         do {
             let input = try JSONDecoder().decode(AnthropicMessagesRequest.self, from: request.body)
-            try await AcceptanceInferenceGuard.shared.observeIngress(input, headers: request.headers)
+            if !simulation { try await AcceptanceInferenceGuard.shared.observeIngress(input, headers: request.headers) }
             try Self.validateSystemTurns(input.messages, headers: request.headers)
             let policy = routing
             let credentials = try await auth.loadCurrent()

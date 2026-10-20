@@ -144,6 +144,11 @@ final class AppModel: ObservableObject {
     @Published var isRefreshingToken = false
     @Published var tokenRefreshError: String?
 
+    let demoMode: Bool
+    var switchSession: (() -> Void)?
+    private var sessionActive = true
+    @Published var demoSampleResult = ""
+    @Published var demoSampleRunning = false
     private let offlinePreview: Bool
     private let configurationStore: any ConfigurationStoring
     private let launchAtLoginController = LaunchAtLoginController()
@@ -164,9 +169,11 @@ final class AppModel: ObservableObject {
         routingUpdateApplier: (@Sendable (ModelRoutingTable, ModelRoute) async -> Void)? = nil,
         modelCatalog: SIWCModelCatalog = SIWCModelCatalog(),
         automaticallyLoadCatalog: Bool = true,
-        offlinePreview: Bool = false
+        offlinePreview: Bool = false,
+        demoMode: Bool = false
     ) {
         self.offlinePreview = offlinePreview
+        self.demoMode = demoMode
         self.configurationStore = configurationStore
         self.modelCatalog = modelCatalog
         self.subscriptionRefresherFactory = subscriptionRefresherFactory
@@ -191,12 +198,12 @@ final class AppModel: ObservableObject {
             verbosity: configuration.advisorRoute.textVerbosity
         )
         self.subscriptionAuthBookmarkDataDraft = configuration.subscriptionAuthBookmarkData
-        self.daemon = GatewayDaemon(configuration: configuration, auth: subscriptionRefresherFactory(URL(fileURLWithPath: configuration.subscriptionAuthFilePath), configuration.subscriptionAuthBookmarkData))
+        self.daemon = GatewayDaemon(configuration: configuration, auth: subscriptionRefresherFactory(URL(fileURLWithPath: configuration.subscriptionAuthFilePath), configuration.subscriptionAuthBookmarkData), demo: demoMode)
         applyConfigurationStatus(configuration)
         syncDrafts(configuration)
         if offlinePreview { return }
-        refreshLaunchAtLogin()
-        if automaticallyLoadCatalog { Task { await loadChatGPTAccounts() } }
+        if !demoMode { refreshLaunchAtLogin() }
+        if automaticallyLoadCatalog && !demoMode { Task { await loadChatGPTAccounts() } }
         refresh()
         refreshCancellable = Timer
             .publish(every: 2.5, on: .main, in: .common)
@@ -204,6 +211,45 @@ final class AppModel: ObservableObject {
             .sink { [weak self] _ in
                 self?.refresh()
             }
+    }
+
+    func installDemoCatalog() {
+        let snapshot = DemoGateway.catalog()
+        modelCatalogSnapshot = snapshot; availableChatGPTModels = snapshot.models; modelCatalogError = nil
+        chatGPTAccounts = [SIWCAccountSummary(id: DemoGateway.accountID, label: "Demo — no real account", clientID: "demo", active: true, authorized: true)]
+        authState = .ready; authText = "Demo — simulated responses"
+    }
+
+    func suspendSession() async {
+        sessionActive = false
+        mappingSaveTask?.cancel(); mappingEditGeneration += 1; modelCatalogLease = UUID()
+        if isSigningIn { await chatGPTSignIn.cancel(); isSigningIn = false }
+        await daemon.stop()
+        daemonState = "stopped"
+    }
+
+    func resumeSession() { sessionActive = true; refresh() }
+
+    func runDemoSample() {
+        guard demoMode, daemonIsRunning, !demoSampleRunning else { return }
+        demoSampleRunning = true; demoSampleResult = "Sending sample through the local gateway…"
+        let config = currentConfiguration
+        Task {
+            defer { demoSampleRunning = false }
+            do {
+                var request = URLRequest(url: URL(string: config.endpoint + config.messagesPath)!)
+                request.httpMethod = "POST"; request.timeoutInterval = 15
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.setValue(config.gatewayAuthToken, forHTTPHeaderField: "x-api-key")
+                request.setValue("demo-sample-" + UUID().uuidString, forHTTPHeaderField: "x-claude-code-session-id")
+                request.httpBody = Data(#"{"model":"claude-demo","max_tokens":256,"stream":false,"messages":[{"role":"user","content":"Show me how the local gateway works."}]}"#.utf8)
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw SIWCError.remote("Demo request failed. Check Activity and Gateway settings.") }
+                let json = try JSONDecoder().decode(JSONObject.self, from: data)
+                demoSampleResult = (json.array("content") ?? []).compactMap { $0.objectValue?.string("text") }.joined(separator: "\n")
+                await refreshSnapshot(runningText: "Demo sample completed · simulated response")
+            } catch { demoSampleResult = error.localizedDescription }
+        }
     }
 
     // MARK: Derived state
@@ -474,7 +520,7 @@ final class AppModel: ObservableObject {
         }
         Task {
             await daemon.stop()
-            daemon = GatewayDaemon(configuration: currentConfiguration, auth: subscriptionRefresherFactory(URL(fileURLWithPath: currentConfiguration.subscriptionAuthFilePath), currentConfiguration.subscriptionAuthBookmarkData))
+            daemon = GatewayDaemon(configuration: currentConfiguration, auth: subscriptionRefresherFactory(URL(fileURLWithPath: currentConfiguration.subscriptionAuthFilePath), currentConfiguration.subscriptionAuthBookmarkData), demo: demoMode)
             do {
                 try await daemon.start()
                 await refreshSnapshot(runningText: "Claudex daemon restarted")
@@ -485,7 +531,7 @@ final class AppModel: ObservableObject {
     }
 
     func refresh() {
-        guard !offlinePreview else { return }
+        guard !offlinePreview, sessionActive else { return }
         Task {
             await refreshSnapshot(runningText: statusText)
         }
@@ -536,6 +582,7 @@ final class AppModel: ObservableObject {
     private let chatGPTSignIn = SIWCSignIn()
 
     func beginChatGPTSignIn(accountID: String? = nil) {
+        guard !demoMode, sessionActive else { return }
         if offlinePreview { isSigningIn = true; signInError = nil; return }
         isSigningIn = true; signInError = nil
         chatGPTSignIn.onCompletion = { [weak self] result in
@@ -559,12 +606,14 @@ final class AppModel: ObservableObject {
         Task { await chatGPTSignIn.cancel(); isSigningIn = false }
     }
     var modelCatalogUsable: Bool {
+        if demoMode { return modelCatalogSnapshot != nil }
         guard let snapshot = modelCatalogSnapshot,
               snapshot.accountID == chatGPTAccounts.first(where: { $0.active && $0.authorized })?.id,
               snapshot.isFresh(), modelCatalogError == nil else { return false }
         return true
     }
     var modelCatalogStatus: String {
+        if demoMode { return "Sample models · simulated · no account required" }
         if isLoadingModelCatalog { return "Updating account models…" }
         if let error = modelCatalogError { return (modelCatalogSnapshot == nil ? "Models unavailable: " : "Using last verified model list; refresh failed: ") + error }
         guard let snapshot = modelCatalogSnapshot else { return "Sign in or refresh the account model list." }
@@ -594,6 +643,7 @@ final class AppModel: ObservableObject {
         return savedExecutorRoutes.compactMap { snapshot.validationError(for: $0, followClientEffort: currentConfiguration.routingTable.allowClientEffort == true) }.first
     }
     func loadChatGPTModelCatalog(force: Bool = true) async {
+        if demoMode { installDemoCatalog(); return }
         guard let expectedAccount = chatGPTAccounts.first(where: { $0.active && $0.authorized })?.id,
               !isLoadingModelCatalog else { return }
         let lease = UUID(); modelCatalogLease = lease
@@ -613,9 +663,11 @@ final class AppModel: ObservableObject {
         }
     }
     func loadChatGPTAccounts(forceCatalogRefresh: Bool = false) async {
+        guard !demoMode, sessionActive else { return }
         guard !offlinePreview else { return }
         do {
             let accounts = try await SIWCAuth.shared.accounts()
+            guard sessionActive else { return }
             chatGPTAccounts = accounts
             let active = accounts.first(where: { $0.active && $0.authorized })?.id
             if catalogAccountID != active {
@@ -631,6 +683,7 @@ final class AppModel: ObservableObject {
         }
     }
     func selectChatGPTAccount(_ id: String) {
+        guard !demoMode else { return }
         mappingSaveTask?.cancel(); mappingEditGeneration += 1
         mappingSaveStatus = "Refresh models for the selected account before editing"
         if offlinePreview { daemonState = "stopped"; modelCatalogSnapshot = nil; availableChatGPTModels = []; modelCatalogError = "Account changed. Refresh models to continue."; return }
@@ -640,6 +693,7 @@ final class AppModel: ObservableObject {
         }
     }
     func signOutChatGPT(_ id: String) {
+        guard !demoMode else { return }
         if offlinePreview { chatGPTAccounts = []; authState = .authorizationRequired; modelCatalogSnapshot = nil; availableChatGPTModels = []; daemonState = "stopped"; return }
         Task {
             do {
@@ -830,6 +884,7 @@ final class AppModel: ObservableObject {
     }
 
     func refreshTokenNow() async {
+        guard !demoMode else { return }
         guard !offlinePreview else { return }
         guard !isRefreshingToken else { return }
         isRefreshingToken = true
@@ -851,7 +906,7 @@ final class AppModel: ObservableObject {
 
     func startTokenStatusPolling() async {
         guard !offlinePreview else { return }
-        while !Task.isCancelled {
+        while !Task.isCancelled && sessionActive {
             await refreshSnapshot(runningText: statusText)
             try? await Task.sleep(for: .seconds(30))
         }
@@ -875,12 +930,13 @@ final class AppModel: ObservableObject {
         currentConfiguration = configuration
         applyConfigurationStatus(configuration)
         syncDrafts(configuration)
-        if !offlinePreview { refreshLaunchAtLogin() }
+        if !offlinePreview && !demoMode { refreshLaunchAtLogin() }
         statusText = "Configuration reloaded"
         refresh()
     }
 
     func toggleLaunchAtLogin() {
+        guard !demoMode else { return }
         guard !offlinePreview else { return }
         do {
             try launchAtLoginController.setEnabled(!launchAtLoginEnabled)
@@ -992,7 +1048,7 @@ final class AppModel: ObservableObject {
         }
         currentConfiguration = configuration
         applyConfigurationStatus(configuration)
-        daemon = GatewayDaemon(configuration: configuration, auth: subscriptionRefresherFactory(URL(fileURLWithPath: configuration.subscriptionAuthFilePath), configuration.subscriptionAuthBookmarkData))
+        daemon = GatewayDaemon(configuration: configuration, auth: subscriptionRefresherFactory(URL(fileURLWithPath: configuration.subscriptionAuthFilePath), configuration.subscriptionAuthBookmarkData), demo: demoMode)
         if restartIfRunning {
             do {
                 try await daemon.start()
@@ -1004,8 +1060,9 @@ final class AppModel: ObservableObject {
     }
 
     private func refreshSnapshot(runningText: String) async {
-        guard !offlinePreview else { return }
+        guard !offlinePreview, sessionActive else { return }
         let snapshot = await daemon.snapshot()
+        guard sessionActive else { return }
         daemonState = snapshot.daemonState
         endpoint = "http://\(snapshot.host):\(snapshot.port)"
         statusText = runningText
@@ -1048,6 +1105,7 @@ final class AppModel: ObservableObject {
         } else {
             authText = snapshot.authError ?? "ChatGPT auth missing"
         }
+        if demoMode { authText = "Demo — simulated responses; no real account connected" }
         doctorNotes = makeDoctorNotes(configurationWarning: snapshot.configurationWarning)
     }
 
@@ -1275,6 +1333,7 @@ struct ContentView: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if model.demoMode { DemoBanner(model: model) }
             HStack(alignment: .center, spacing: 8) {
                 MBDot(state: error != nil ? .fault : (model.daemonIsRunning ? .live : .idle), size: 7)
                 VStack(alignment: .leading, spacing: 2) {

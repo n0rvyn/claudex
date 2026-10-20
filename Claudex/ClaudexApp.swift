@@ -5,17 +5,18 @@ import CCRouterCore
 struct ClaudexApp: App {
     @NSApplicationDelegateAdaptor(ClaudexAppDelegate.self) private var appDelegate
     @StateObject private var dockIconPreference = DockIconPreference.shared
-    @StateObject private var model: AppModel
+    @StateObject private var session: AppSession
+    private var model: AppModel { session.model }
     init() {
         #if DEBUG
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil || NSClassFromString("XCTestCase") != nil {
-            _model = StateObject(wrappedValue: AppModel.visualFixture("connected")); return
+            _session = StateObject(wrappedValue: AppSession(model: AppModel.visualFixture("connected"))); return
         }
         if let state = ProcessInfo.processInfo.environment["CLAUDEX_UI_FIXTURE"] {
-            _model = StateObject(wrappedValue: AppModel.visualFixture(state)); return
+            _session = StateObject(wrappedValue: AppSession(model: AppModel.visualFixture(state))); return
         }
         #endif
-        _model = StateObject(wrappedValue: AppModel())
+        _session = StateObject(wrappedValue: AppSession())
     }
     @AppStorage("claudex.appearance") private var appearanceRaw: Int = 0
 
@@ -36,12 +37,14 @@ struct ClaudexApp: App {
         let _ = { appDelegate.model = model }()
         MenuBarExtra("Claudex", systemImage: "terminal.fill") {
             ContentView(model: model)
+                .id(ObjectIdentifier(model))
                 .preferredColorScheme(preferredColorScheme)
         }
         .menuBarExtraStyle(.window)
 
         Settings {
             DoctorSettingsView(model: model)
+                .id(ObjectIdentifier(model))
                 .environmentObject(dockIconPreference)
                 .frame(minWidth: 680, idealWidth: 820, maxWidth: .infinity, minHeight: 520, idealHeight: 660, maxHeight: .infinity)
                 .preferredColorScheme(preferredColorScheme)
