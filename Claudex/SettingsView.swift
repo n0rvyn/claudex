@@ -529,7 +529,9 @@ private struct ClaudeCodeSettingsTab: View {
 private struct UpstreamSettingsTab: View {
     @ObservedObject var model: AppModel
     private var draftError: String? {
+        guard model.isShowingActiveUpstream else { return nil }
         let route = model.fallbackRouteDraft.route
+        if model.usesAPIKey && (route.upstreamModel.isEmpty || model.advisorRouteDraft.upstreamModel.isEmpty) { return nil }
         if !model.useAdvancedRouting, model.modelCatalogUsable {
             guard let selected = model.availableChatGPTModels.first(where: { $0.id == route.upstreamModel }) else {
                 return "Saved model \(route.upstreamModel) is unavailable. Choose an account model; saved settings stay intact until you apply changes."
@@ -544,93 +546,179 @@ private struct UpstreamSettingsTab: View {
         ScrollViewReader { proxy in
         SettingsShell {
             Text("Account & model").font(MBFont.title).padding(.bottom, 6)
-            Text(model.demoMode ? "Explore sample mappings, start the gateway, and run a simulated request." : "Connect ChatGPT, map Claude models, then start the gateway.")
+            Text(model.demoMode ? "Explore sample mappings, start the gateway, and run a simulated request." : "Connect OpenAI, map Claude models, then start the gateway.")
                 .foregroundStyle(MBColor.inkDim).padding(.bottom, 22)
-            MBSection(title: "1. Connect ChatGPT") {
+            MBSection(title: model.demoMode ? "1. Connect ChatGPT" : "1. Connect OpenAI") {
                 VStack(alignment: .leading, spacing: 10) {
-                    ForEach(model.demoMode ? [] : model.chatGPTAccounts) { account in
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "person.crop.circle").foregroundStyle(MBColor.inkDim)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(account.label).textSelection(.enabled)
-                                Text(account.active && account.authorized ? "Connected · selected account" : account.authorized ? "Connected" : "Authorization needed")
-                                    .font(MBFont.caption).foregroundStyle(MBColor.inkDim)
-                            }.frame(maxWidth: .infinity, alignment: .leading)
-                            if !account.active && account.authorized { Button("Use") { model.selectChatGPTAccount(account.id) } }
-                            if account.authorized { Button("Sign out") { model.signOutChatGPT(account.id) } }
-                        }
+                    if !model.demoMode {
+                        Picker("Connection method", selection: Binding(
+                            get: { model.upstreamPane },
+                            set: { mode in Task { await model.selectUpstreamPane(mode) } }
+                        )) {
+                            Text("ChatGPT subscription").tag(UpstreamMode.chatGPTSubscription)
+                            Text("OpenAI API key").tag(UpstreamMode.openAIAPIKey)
+                        }.pickerStyle(.segmented).labelsHidden()
+                            .disabled(model.isChangingUpstream || model.isSigningIn)
                     }
-                    if model.demoMode {
-                        Text("Demo uses isolated sample models. Exit Demo to connect a real account.")
-                    } else if model.isSigningIn {
-                        HStack { ProgressView().controlSize(.small); Text("Finish connecting in your browser"); Button("Cancel") { model.cancelChatGPTSignIn() } }
-                        Text("You can cancel and try again without changing your routing.").font(MBFont.caption).foregroundStyle(MBColor.inkDim)
+                    if !model.demoMode && model.upstreamPane == .openAIAPIKey {
+                        OpenAIKeySettings(model: model)
                     } else {
-                        HStack {
-                            Button(model.chatGPTAccounts.contains(where: { $0.authorized }) ? "Connect another account" : "Connect ChatGPT") { model.beginChatGPTSignIn() }
-                                .buttonStyle(.bordered)
-                            Button("Try Demo") { model.switchSession?() }.buttonStyle(.bordered)
+                        ForEach(model.demoMode ? [] : model.chatGPTAccounts) { account in
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "person.crop.circle").foregroundStyle(MBColor.inkDim)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(account.label).textSelection(.enabled)
+                                    Text(account.active && account.authorized ? "Connected · selected account" : account.authorized ? "Connected" : "Authorization needed")
+                                        .font(MBFont.caption).foregroundStyle(MBColor.inkDim)
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                                if !account.active && account.authorized { Button("Use") { model.selectChatGPTAccount(account.id) } }
+                                if account.authorized { Button("Sign out") { model.signOutChatGPT(account.id) } }
+                            }
                         }
-                        Text("Demo needs no account and uses clearly labelled simulated responses.").font(MBFont.caption)
+                        if model.demoMode {
+                            Text("Demo uses isolated sample models. Exit Demo to connect a real account.")
+                        } else if model.isSigningIn {
+                            HStack { ProgressView().controlSize(.small); Text("Finish connecting in your browser"); Button("Cancel") { model.cancelChatGPTSignIn() } }
+                            Text("You can cancel and try again without changing your routing.").font(MBFont.caption).foregroundStyle(MBColor.inkDim)
+                        } else {
+                            HStack {
+                                Button(model.chatGPTAccounts.contains(where: { $0.authorized }) ? "Connect another account" : "Connect ChatGPT") { model.beginChatGPTSignIn() }
+                                    .buttonStyle(.bordered)
+                                Button("Try Demo") { model.switchSession?() }.buttonStyle(.bordered)
+                            }
+                            Text("Demo needs no account and uses clearly labelled simulated responses.").font(MBFont.caption)
+                        }
+                        if let error = model.signInError { Text(error).foregroundStyle(MBColor.faultInk).textSelection(.enabled) }
                     }
-                    if let error = model.signInError { Text(error).foregroundStyle(MBColor.faultInk).textSelection(.enabled) }
                 }.padding(.vertical, 12)
             }
             MBSection(title: "2. Model mapping") {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(alignment: .top) {
                         if model.isLoadingModelCatalog { ProgressView().controlSize(.small) }
-                        Text(model.modelCatalogStatus).font(MBFont.caption).foregroundStyle(MBColor.inkDim).frame(maxWidth: .infinity, alignment: .leading)
-                        Button("Refresh") { Task { await model.loadChatGPTModelCatalog() } }
-                            .disabled(model.isLoadingModelCatalog || !model.chatGPTAccounts.contains(where: { $0.active && $0.authorized }))
+                        Text(model.isShowingActiveUpstream ? model.modelCatalogStatus : "Verify the API key to load its models.")
+                            .font(MBFont.caption).foregroundStyle(MBColor.inkDim).frame(maxWidth: .infinity, alignment: .leading)
+                        Button("Refresh") { Task { await model.refreshUpstreamModels() } }
+                            .disabled(!model.canRefreshUpstreamModels || !model.isShowingActiveUpstream)
                     }
-                    Toggle("Use the same model for all", isOn: Binding(
-                        get: { !model.useAdvancedRouting },
-                        set: { same in
-                            model.useAdvancedRouting = !same
-                            if !same { model.prepareClaudeModelRows() }
-                        }
-                    ))
-                    Toggle("Allow Claude to adjust", isOn: $model.allowClaudeAdjustment)
-                    Text(model.allowClaudeAdjustment ? "Explicit client effort is preserved. Missing / auto uses the target model default unless you select a fallback. An optional maximum rejects higher requests; unsupported effort and thinking budgets are rejected." : "Chosen model and effort are fixed. Claude’s effort and thinking settings are overridden.")
-                        .font(MBFont.caption).foregroundStyle(MBColor.inkDim)
-                    MappingColumnHeader(adjustable: model.allowClaudeAdjustment)
-                    if !model.useAdvancedRouting {
-                        MappingRouteRow(title: "All roles", draft: $model.fallbackRouteDraft, onFocus: { proxy.scrollTo("fallback", anchor: .center) }).environmentObject(model).id("fallback")
+                    if !model.isShowingActiveUpstream {
+                        Toggle("Use the same model for all", isOn: .constant(true)).disabled(true)
+                        Toggle("Allow Claude to adjust", isOn: .constant(false)).disabled(true)
+                        MappingColumnHeader(adjustable: false)
+                        MappingRouteRow(title: "All roles", draft: .constant(.unconfigured), onFocus: {}).environmentObject(model).disabled(true)
                     } else {
-                        MappingRouteRow(title: "Fable", draft: $model.fableRouteDraft, onFocus: { proxy.scrollTo("fable", anchor: .center) }).environmentObject(model).id("fable")
-                        if model.hasFableOverrides { Text("Existing ordered custom rules take precedence over the Fable default.").font(MBFont.caption).foregroundStyle(MBColor.inkDim) }
-                        ForEach(["opus", "sonnet", "haiku"], id: \.self) { keyword in
-                            ClaudeModelRouteRow(model: model, keyword: keyword, onFocus: { proxy.scrollTo(keyword, anchor: .center) }).id(keyword)
+                        Toggle("Use the same model for all", isOn: Binding(
+                            get: { !model.useAdvancedRouting },
+                            set: { same in
+                                model.useAdvancedRouting = !same
+                                if !same { model.prepareClaudeModelRows() }
+                            }
+                        ))
+                        Toggle("Allow Claude to adjust", isOn: $model.allowClaudeAdjustment)
+                        Text(model.allowClaudeAdjustment ? "Explicit client effort is preserved. Missing / auto uses the target model default unless you select a fallback. An optional maximum rejects higher requests; unsupported effort and thinking budgets are rejected." : "Chosen model and effort are fixed. Claude’s effort and thinking settings are overridden.")
+                            .font(MBFont.caption).foregroundStyle(MBColor.inkDim)
+                        MappingColumnHeader(adjustable: model.allowClaudeAdjustment)
+                        if !model.useAdvancedRouting {
+                            MappingRouteRow(title: "All roles", draft: $model.fallbackRouteDraft, onFocus: { proxy.scrollTo("fallback", anchor: .center) }).environmentObject(model).id("fallback")
+                        } else {
+                            MappingRouteRow(title: "Fable", draft: $model.fableRouteDraft, onFocus: { proxy.scrollTo("fable", anchor: .center) }).environmentObject(model).id("fable")
+                            if model.hasFableOverrides { Text("Existing ordered custom rules take precedence over the Fable default.").font(MBFont.caption).foregroundStyle(MBColor.inkDim) }
+                            ForEach(["opus", "sonnet", "haiku"], id: \.self) { keyword in
+                                ClaudeModelRouteRow(model: model, keyword: keyword, onFocus: { proxy.scrollTo(keyword, anchor: .center) }).id(keyword)
+                            }
+                            Divider().padding(.vertical, 4)
+                            MappingRouteRow(title: "Other", draft: $model.fallbackRouteDraft, onFocus: { proxy.scrollTo("fallback", anchor: .center) }).environmentObject(model).id("fallback")
+                            Text("Fallback for Claude model names that have no matching rule.").font(MBFont.caption).foregroundStyle(MBColor.inkDim)
                         }
-                        Divider().padding(.vertical, 4)
-                        MappingRouteRow(title: "Other", draft: $model.fallbackRouteDraft, onFocus: { proxy.scrollTo("fallback", anchor: .center) }).environmentObject(model).id("fallback")
-                        Text("Fallback for Claude model names that have no matching rule.").font(MBFont.caption).foregroundStyle(MBColor.inkDim)
-                    }
-                    if model.modelCatalogUsable, model.routingSaveError == nil, let error = draftError { Text(error).font(MBFont.caption).foregroundStyle(MBColor.faultInk).textSelection(.enabled) }
-                    Text(model.mappingSaveStatus).font(MBFont.caption).foregroundStyle(model.routingSaveError == nil ? MBColor.inkDim : MBColor.faultInk)
-                    if let error = model.routingSaveError {
-                        Text(error).font(MBFont.caption).foregroundStyle(MBColor.faultInk).textSelection(.enabled)
-                        HStack {
-                            Button("Retry saving") { model.scheduleMappingSave() }
-                            Button("Restore saved mapping") { model.reloadPersistedConfiguration() }
+                        if model.modelCatalogUsable, model.routingSaveError == nil, let error = draftError { Text(error).font(MBFont.caption).foregroundStyle(MBColor.faultInk).textSelection(.enabled) }
+                        Text(model.mappingSaveStatus).font(MBFont.caption).foregroundStyle(model.routingSaveError == nil ? MBColor.inkDim : MBColor.faultInk)
+                        if let error = model.routingSaveError {
+                            Text(error).font(MBFont.caption).foregroundStyle(MBColor.faultInk).textSelection(.enabled)
+                            HStack {
+                                Button("Retry saving") { model.scheduleMappingSave() }
+                                Button("Restore saved mapping") { model.reloadPersistedConfiguration() }
+                            }
                         }
                     }
-                }.padding(.vertical, 12)
+                }.padding(.vertical, 12).disabled(model.isChangingUpstream)
             }
             MBSection(title: "Advisor") {
-                AdvisorRouteRow(draft: $model.advisorRouteDraft).environmentObject(model)
+                AdvisorRouteRow(draft: model.isShowingActiveUpstream ? $model.advisorRouteDraft : .constant(.unconfigured))
+                    .environmentObject(model)
+                    .disabled(!model.isShowingActiveUpstream || model.isChangingUpstream)
                     .padding(.vertical, 12)
             }
             if model.statusText.hasPrefix("Failed") { Text(model.statusText).foregroundStyle(MBColor.faultInk).padding(.bottom, 12) }
             if model.showConnectionInstructions && model.daemonIsRunning {
-                Text(model.demoMode ? "Demo requests return simulated responses without using a ChatGPT plan." : "Paste the connection exports into your terminal, then launch Claude Code. Requests use your ChatGPT plan.").font(MBFont.caption)
+                Text(model.demoMode ? "Demo requests return simulated responses without using a ChatGPT plan." : "Paste the connection exports into your terminal, then launch Claude Code. " + (model.usesAPIKey ? "Requests use your OpenAI API billing." : "Requests use your ChatGPT plan.")).font(MBFont.caption)
                 HStack { Button("Copy connection exports") { model.copyEnvSnippet() }; Button("Done") { model.showConnectionInstructions = false } }.padding(.vertical, 10)
             }
-            SelectedModelHints(model: model)
+            if model.isShowingActiveUpstream { SelectedModelHints(model: model) }
         }
         .onAppear { model.enableMappingAutosave() }
-        .task { await model.loadChatGPTAccounts(); await model.startTokenStatusPolling() }
+        .task { await model.loadUpstreamAccounts(); await model.startTokenStatusPolling() }
+        }
+    }
+}
+
+private extension RouteDraft {
+    static let unconfigured = Self(upstreamModel: "", effort: "", verbosity: "")
+}
+
+private struct OpenAIKeySettings: View {
+    @ObservedObject var model: AppModel
+    @State private var key = ""
+    @State private var replacing = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !model.hasAPIKey || replacing {
+                Text("API key").font(MBFont.captionB)
+                HStack {
+                    SecureField("Paste OpenAI API key", text: $key)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(saveKey)
+                    Button("Save & verify", action: saveKey)
+                        .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if replacing {
+                        Button("Cancel") {
+                            key = ""
+                            replacing = false
+                        }
+                    }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: "key.horizontal").foregroundStyle(MBColor.inkDim)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("OpenAI API key")
+                        Text(model.apiKeyConnectionStatus)
+                            .font(MBFont.caption).foregroundStyle(MBColor.inkDim)
+                    }
+                    Spacer()
+                    Button("Replace key") { replacing = true }
+                    Button("Remove") { Task { await model.removeAPIKey() } }
+                }
+            }
+            Text("Requests use your OpenAI API billing.")
+                .font(MBFont.caption).foregroundStyle(MBColor.inkDim)
+            if model.isChangingUpstream {
+                ProgressView().controlSize(.small).accessibilityLabel("Updating connection")
+            }
+            if let error = model.apiKeyError {
+                Text(error).foregroundStyle(MBColor.faultInk).textSelection(.enabled)
+            }
+        }
+        .buttonStyle(.bordered)
+        .disabled(model.isChangingUpstream)
+    }
+
+    private func saveKey() {
+        guard !model.isChangingUpstream, !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let submittedKey = key
+        key = ""
+        Task {
+            if await model.saveAndVerifyAPIKey(submittedKey) { replacing = false }
         }
     }
 }
@@ -860,7 +948,7 @@ private struct RouteDraftPickers: View {
             HStack(spacing: 8) {
                 RoutePickerColumn(title: "Model") {
                     Picker("Model", selection: $draft.upstreamModel) {
-                        if selected == nil { Text("Unavailable: " + draft.upstreamModel).tag(draft.upstreamModel).disabled(true) }
+                        if selected == nil { Text(draft.upstreamModel.isEmpty ? "Choose model" : "Unavailable: " + draft.upstreamModel).tag(draft.upstreamModel).disabled(true) }
                         ForEach(model.availableChatGPTModels) { item in Text(item.label).tag(item.id) }
                     }
                     .labelsHidden().focused($focusedField, equals: .model)
@@ -1185,7 +1273,7 @@ private struct MappingRouteRow: View {
     }
     private var modelPicker: some View {
             Picker(title + " OpenAI model", selection: $draft.upstreamModel) {
-                if selected == nil { Text("Unavailable: " + draft.upstreamModel).tag(draft.upstreamModel).disabled(true) }
+                if selected == nil { Text(draft.upstreamModel.isEmpty ? "Choose model" : "Unavailable: " + draft.upstreamModel).tag(draft.upstreamModel).disabled(true) }
                 ForEach(model.availableChatGPTModels) { item in Text(item.label).tag(item.id) }
             }.labelsHidden().frame(minWidth: MappingColumnSizing.modelMinimum, idealWidth: MappingColumnSizing.modelMinimum, maxWidth: MappingColumnSizing.modelMaximum).focused($focus, equals: .model).disabled(!model.modelCatalogUsable)
                 .onChange(of: draft.upstreamModel) { _, _ in if !efforts.contains(draft.effort) { draft.effort = "" } }
@@ -1217,7 +1305,7 @@ private struct AdvisorRouteRow: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Model").font(MBFont.caption).foregroundStyle(MBColor.inkDim)
                 Picker("Advisor Model", selection: $draft.upstreamModel) {
-                    if selected == nil { Text("Unavailable: " + draft.upstreamModel).tag(draft.upstreamModel).disabled(true) }
+                    if selected == nil { Text(draft.upstreamModel.isEmpty ? "Choose model" : "Unavailable: " + draft.upstreamModel).tag(draft.upstreamModel).disabled(true) }
                     ForEach(model.availableChatGPTModels) { item in Text(item.label).tag(item.id) }
                 }.labelsHidden().disabled(!model.modelCatalogUsable)
                     .onChange(of: draft.upstreamModel) { _, _ in

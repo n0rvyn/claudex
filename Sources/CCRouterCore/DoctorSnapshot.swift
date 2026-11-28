@@ -30,6 +30,7 @@ public struct DoctorSnapshot: Codable, Sendable {
     public let traceDiagnostics: TraceDiagnostics
     public let pendingToolTurnsCount: Int
     public var traffic: SIWCTrafficSnapshot? = nil
+    public var upstreamMode: UpstreamMode? = nil
 
     public init(
         host: String,

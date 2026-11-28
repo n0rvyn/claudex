@@ -17,7 +17,11 @@ protocol ConfigurationStoring {
 extension ConfigurationStoring {
     func saveVerified(configuration: RouterConfiguration) throws -> RouterConfiguration {
         let saved = save(configuration: configuration)
-        guard loadOrCreate().routingTable == saved.routingTable else {
+        let persisted = loadOrCreate()
+        guard persisted.routingTable == saved.routingTable,
+              persisted.advisorRoute == saved.advisorRoute,
+              persisted.upstreamMode == saved.upstreamMode,
+              persisted.inactiveRouting == saved.inactiveRouting else {
             throw NSError(domain: "Claudex.Configuration", code: 1, userInfo: [NSLocalizedDescriptionKey: "Settings could not be saved. Your last saved mapping remains active."])
         }
         return saved
@@ -157,6 +161,7 @@ final class AppModel: ObservableObject {
     private var subscriptionAuthBookmarkDataDraft: Data?
     private let subscriptionRefresherFactory: @Sendable (URL, Data?) -> any SubscriptionSessionProviding
     private let modelCatalog: SIWCModelCatalog
+    private let apiKeySession: OpenAIAPIKeySession
     private var modelCatalogLease = UUID()
     private var catalogAccountID: String?
     private let routingUpdateApplier: (@Sendable (ModelRoutingTable, ModelRoute) async -> Void)?
@@ -168,6 +173,7 @@ final class AppModel: ObservableObject {
         },
         routingUpdateApplier: (@Sendable (ModelRoutingTable, ModelRoute) async -> Void)? = nil,
         modelCatalog: SIWCModelCatalog = SIWCModelCatalog(),
+        apiKeySession: OpenAIAPIKeySession = OpenAIAPIKeySession(),
         automaticallyLoadCatalog: Bool = true,
         offlinePreview: Bool = false,
         demoMode: Bool = false
@@ -176,10 +182,12 @@ final class AppModel: ObservableObject {
         self.demoMode = demoMode
         self.configurationStore = configurationStore
         self.modelCatalog = modelCatalog
+        self.apiKeySession = apiKeySession
         self.subscriptionRefresherFactory = subscriptionRefresherFactory
         self.routingUpdateApplier = routingUpdateApplier
         let configuration = configurationStore.loadOrCreate()
         self.currentConfiguration = configuration
+        self.upstreamPane = configuration.upstreamMode
         self.gatewayHostDraft = configuration.host
         self.gatewayPortDraft = String(configuration.port)
         self.responsesURLDraft = configuration.responsesURL
@@ -198,12 +206,12 @@ final class AppModel: ObservableObject {
             verbosity: configuration.advisorRoute.textVerbosity
         )
         self.subscriptionAuthBookmarkDataDraft = configuration.subscriptionAuthBookmarkData
-        self.daemon = GatewayDaemon(configuration: configuration, auth: subscriptionRefresherFactory(URL(fileURLWithPath: configuration.subscriptionAuthFilePath), configuration.subscriptionAuthBookmarkData), demo: demoMode)
+        self.daemon = GatewayDaemon(configuration: configuration, auth: subscriptionRefresherFactory(URL(fileURLWithPath: configuration.subscriptionAuthFilePath), configuration.subscriptionAuthBookmarkData), demo: demoMode, apiKeySession: apiKeySession)
         applyConfigurationStatus(configuration)
         syncDrafts(configuration)
         if offlinePreview { return }
         if !demoMode { refreshLaunchAtLogin() }
-        if automaticallyLoadCatalog && !demoMode { Task { await loadChatGPTAccounts() } }
+        if automaticallyLoadCatalog && !demoMode { Task { await loadUpstreamAccounts() } }
         refresh()
         refreshCancellable = Timer
             .publish(every: 2.5, on: .main, in: .common)
@@ -266,7 +274,7 @@ final class AppModel: ObservableObject {
     }
 
     var canStartDaemon: Bool {
-        daemonIsRunning || (isUpstreamReady && savedRoutingCatalogError == nil)
+        daemonIsRunning || (!isChangingUpstream && isUpstreamReady && savedRoutingCatalogError == nil)
     }
 
     var primaryActionLabel: String {
@@ -326,6 +334,7 @@ final class AppModel: ObservableObject {
     }
 
     var authActionTitle: String {
+        if usesAPIKey, requiresAuthAttention { return "OpenAI API key needed" }
         switch authState {
         case .authorizationRequired?:
             return "Authorize upstream auth"
@@ -404,6 +413,7 @@ final class AppModel: ObservableObject {
     }
 
     var upstreamDisplayName: String {
+        if usesAPIKey { return "OpenAI API key" }
         guard let host = URL(string: currentConfiguration.responsesURL)?.host else { return "Upstream" }
         if host.contains("chatgpt.com") { return "ChatGPT Codex" }
         if host.contains("anthropic.com") { return "Anthropic" }
@@ -520,7 +530,7 @@ final class AppModel: ObservableObject {
         }
         Task {
             await daemon.stop()
-            daemon = GatewayDaemon(configuration: currentConfiguration, auth: subscriptionRefresherFactory(URL(fileURLWithPath: currentConfiguration.subscriptionAuthFilePath), currentConfiguration.subscriptionAuthBookmarkData), demo: demoMode)
+            daemon = GatewayDaemon(configuration: currentConfiguration, auth: subscriptionRefresherFactory(URL(fileURLWithPath: currentConfiguration.subscriptionAuthFilePath), currentConfiguration.subscriptionAuthBookmarkData), demo: demoMode, apiKeySession: apiKeySession)
             do {
                 try await daemon.start()
                 await refreshSnapshot(runningText: "Claudex daemon restarted")
@@ -579,6 +589,176 @@ final class AppModel: ObservableObject {
     @Published var chatGPTAccounts: [SIWCAccountSummary] = []
     @Published var signInError: String?
     @Published var isSigningIn = false
+    @Published private(set) var upstreamPane: UpstreamMode
+    @Published private(set) var apiKeyAccountID: String?
+    @Published private(set) var apiKeyError: String?
+    @Published private(set) var isChangingUpstream = false
+    private var apiKeyRejected = false
+
+    var usesAPIKey: Bool { currentConfiguration.upstreamMode == .openAIAPIKey }
+    var hasAPIKey: Bool { apiKeyAccountID != nil }
+    var apiKeyConnectionStatus: String {
+        if apiKeyRejected { return "Verification needed" }
+        if usesAPIKey && modelCatalogSnapshot?.accountID == apiKeyAccountID && modelCatalogSnapshot != nil {
+            return "Verified · In use"
+        }
+        return usesAPIKey ? "Saved · In use" : "Saved"
+    }
+    var isShowingActiveUpstream: Bool { upstreamPane == currentConfiguration.upstreamMode }
+
+    private var activeCatalogID: String? {
+        usesAPIKey ? apiKeyAccountID : chatGPTAccounts.first(where: { $0.active && $0.authorized })?.id
+    }
+
+    var canRefreshUpstreamModels: Bool { activeCatalogID != nil && !isLoadingModelCatalog && !isChangingUpstream }
+
+    func loadUpstreamAccounts() async {
+        guard !demoMode, !offlinePreview, sessionActive, !isChangingUpstream else { return }
+        do {
+            let accountID = try await apiKeySession.loadCurrent().accountID
+            guard sessionActive, !isChangingUpstream else { return }
+            apiKeyAccountID = accountID
+        } catch {
+            guard sessionActive, !isChangingUpstream else { return }
+            apiKeyAccountID = nil
+            apiKeyError = (error as? OpenAIAPIKeyError) == .missing ? nil : error.localizedDescription
+        }
+        if usesAPIKey { await refreshUpstreamModels(force: false) }
+        else { await loadChatGPTAccounts() }
+    }
+
+    func selectUpstreamPane(_ mode: UpstreamMode) async {
+        guard !demoMode, sessionActive, !isChangingUpstream else { return }
+        upstreamPane = mode
+        apiKeyError = nil
+        guard mode != currentConfiguration.upstreamMode, mode == .chatGPTSubscription || hasAPIKey else { return }
+        isChangingUpstream = true
+        defer { isChangingUpstream = false }
+        do { try await activateUpstream(mode) }
+        catch {
+            upstreamPane = currentConfiguration.upstreamMode
+            statusText = "Failed to change connection: " + error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    func saveAndVerifyAPIKey(_ key: String) async -> Bool {
+        guard !demoMode, !offlinePreview, sessionActive, !isChangingUpstream else { return false }
+        isChangingUpstream = true
+        apiKeyError = nil
+        defer { isChangingUpstream = false }
+        if usesAPIKey { await pauseForUpstreamChange() }
+        do {
+            let snapshot = try await apiKeySession.saveVerifiedKey(key)
+            apiKeyAccountID = snapshot.accountID
+            apiKeyRejected = false
+            if usesAPIKey {
+                resetUpstreamCatalog()
+                installCatalog(snapshot)
+                await refreshSnapshot(runningText: "Gateway paused after API key change")
+            } else {
+                try await activateUpstream(.openAIAPIKey, apiCatalog: snapshot)
+            }
+            return true
+        } catch {
+            apiKeyError = error.localizedDescription
+            return false
+        }
+    }
+
+    func removeAPIKey() async {
+        guard !demoMode, !offlinePreview, sessionActive, !isChangingUpstream else { return }
+        isChangingUpstream = true
+        apiKeyError = nil
+        defer { isChangingUpstream = false }
+        if usesAPIKey { await pauseForUpstreamChange() }
+        do {
+            try await apiKeySession.removeKey()
+            apiKeyAccountID = nil
+            apiKeyRejected = false
+            if usesAPIKey {
+                resetUpstreamCatalog()
+                await refreshSnapshot(runningText: "API key removed")
+            }
+        } catch { apiKeyError = error.localizedDescription }
+    }
+
+    private func activateUpstream(_ mode: UpstreamMode, apiCatalog: SIWCModelCatalogSnapshot? = nil) async throws {
+        await pauseForUpstreamChange()
+        // Preserve a valid edit that is still waiting for the autosave debounce.
+        if mappingSaveTask != nil, modelCatalogUsable {
+            mappingSaveTask?.cancel()
+            await saveRoutingAndApply(syncSavedDrafts: false, onlyRouting: true)
+        }
+        let saved = try configurationStore.saveVerified(configuration: currentConfiguration.selectingUpstream(mode))
+        mappingSaveTask?.cancel()
+        mappingEditGeneration += 1
+        mappingSaveStatus = ""
+        routingSaveError = nil
+        resetUpstreamCatalog()
+        syncRoutingDraftsFromConfiguration(saved)
+        upstreamPane = mode
+        await replaceDaemon(with: saved, restartIfRunning: false)
+        if let apiCatalog { installCatalog(apiCatalog) }
+        else if !offlinePreview {
+            if mode == .chatGPTSubscription { await loadChatGPTAccounts() }
+            else { await refreshUpstreamModels(force: false) }
+        }
+        statusText = "Gateway paused after connection change"
+    }
+
+    private func pauseForUpstreamChange() async {
+        if !offlinePreview { await daemon.stop() }
+        daemonState = "stopped"
+        showConnectionInstructions = false
+    }
+
+    private func resetUpstreamCatalog() {
+        catalogAccountID = nil
+        modelCatalogLease = UUID()
+        isLoadingModelCatalog = false
+        modelCatalogSnapshot = nil
+        availableChatGPTModels = []
+        modelCatalogError = nil
+    }
+
+    private func installCatalog(_ snapshot: SIWCModelCatalogSnapshot) {
+        modelCatalogSnapshot = snapshot
+        availableChatGPTModels = snapshot.models
+        modelCatalogError = nil
+    }
+
+    func refreshUpstreamModels(force: Bool = true) async {
+        guard usesAPIKey else { await loadChatGPTModelCatalog(force: force); return }
+        guard !offlinePreview, let expected = apiKeyAccountID, !isLoadingModelCatalog,
+              force || !modelCatalogUsable else { return }
+        let lease = UUID()
+        modelCatalogLease = lease
+        isLoadingModelCatalog = true
+        defer { if modelCatalogLease == lease { isLoadingModelCatalog = false } }
+        do {
+            let snapshot = try await apiKeySession.modelCatalog(force: force)
+            guard modelCatalogLease == lease, apiKeyAccountID == snapshot.accountID, expected == snapshot.accountID else { return }
+            apiKeyError = nil
+            apiKeyRejected = false
+            installCatalog(snapshot)
+            await refreshSnapshot(runningText: statusText)
+        } catch {
+            guard modelCatalogLease == lease else { return }
+            modelCatalogError = error.localizedDescription
+            if let failure = error as? OpenAIAPIKeyError {
+                switch failure {
+                case .invalid, .denied:
+                    apiKeyError = failure.localizedDescription
+                    apiKeyRejected = true
+                    await pauseForUpstreamChange()
+                    await refreshSnapshot(runningText: "Gateway paused after API key rejection")
+                default:
+                    break
+                }
+            }
+        }
+    }
     private let chatGPTSignIn = SIWCSignIn()
 
     func beginChatGPTSignIn(accountID: String? = nil) {
@@ -608,7 +788,7 @@ final class AppModel: ObservableObject {
     var modelCatalogUsable: Bool {
         if demoMode { return modelCatalogSnapshot != nil }
         guard let snapshot = modelCatalogSnapshot,
-              snapshot.accountID == chatGPTAccounts.first(where: { $0.active && $0.authorized })?.id,
+              snapshot.accountID == activeCatalogID,
               snapshot.isFresh(), modelCatalogError == nil else { return false }
         return true
     }
@@ -616,7 +796,7 @@ final class AppModel: ObservableObject {
         if demoMode { return "Sample models · simulated · no account required" }
         if isLoadingModelCatalog { return "Updating account models…" }
         if let error = modelCatalogError { return (modelCatalogSnapshot == nil ? "Models unavailable: " : "Using last verified model list; refresh failed: ") + error }
-        guard let snapshot = modelCatalogSnapshot else { return "Sign in or refresh the account model list." }
+        guard let snapshot = modelCatalogSnapshot else { return usesAPIKey ? "Verify the API key or refresh its model list." : "Sign in or refresh the account model list." }
         let stamp = snapshot.fetchedAt.formatted(date: .abbreviated, time: .shortened)
         return modelCatalogUsable ? "Account models · updated " + stamp + " · cache valid for 1 hour"
             : "Model list stale · last updated " + stamp + " · refresh to discover changes"
@@ -630,7 +810,7 @@ final class AppModel: ObservableObject {
     }
     var claudeCompactionWindow: Int? {
         guard let snapshot = modelCatalogSnapshot,
-              snapshot.accountID == chatGPTAccounts.first(where: { $0.active && $0.authorized })?.id else { return nil }
+              snapshot.accountID == activeCatalogID else { return nil }
         return snapshot.claudeCompactionWindow(for: savedExecutorRoutes)
     }
     var claudeLaunchSnippet: String {
@@ -638,12 +818,24 @@ final class AppModel: ObservableObject {
         return envSnippet + "\nexport CLAUDE_CODE_AUTO_COMPACT_WINDOW=\(window)"
     }
     var savedRoutingCatalogError: String? {
+        if usesAPIKey && !modelCatalogUsable {
+            return hasAPIKey ? "Refresh the API key’s models before starting." : "Add an OpenAI API key before starting."
+        }
+        if usesAPIKey && savedExecutorRoutes.contains(where: { $0.upstreamModel.isEmpty }) {
+            return "Choose and save a model for Claude Code."
+        }
         guard let snapshot = modelCatalogSnapshot,
-              snapshot.accountID == chatGPTAccounts.first(where: { $0.active && $0.authorized })?.id else { return nil }
-        return savedExecutorRoutes.compactMap { snapshot.validationError(for: $0, followClientEffort: currentConfiguration.routingTable.allowClientEffort == true) }.first
+              snapshot.accountID == activeCatalogID else { return nil }
+        let executorError = savedExecutorRoutes.compactMap {
+            snapshot.validationError(for: $0, followClientEffort: currentConfiguration.routingTable.allowClientEffort == true)
+        }.first
+        guard usesAPIKey, executorError == nil else { return executorError }
+        if currentConfiguration.advisorRoute.upstreamModel.isEmpty { return "Choose and save a model for Advisor." }
+        return snapshot.validationError(for: currentConfiguration.advisorRoute).map { "Advisor · " + $0 }
     }
     func loadChatGPTModelCatalog(force: Bool = true) async {
         if demoMode { installDemoCatalog(); return }
+        guard !usesAPIKey else { return }
         guard let expectedAccount = chatGPTAccounts.first(where: { $0.active && $0.authorized })?.id,
               !isLoadingModelCatalog else { return }
         let lease = UUID(); modelCatalogLease = lease
@@ -663,11 +855,11 @@ final class AppModel: ObservableObject {
         }
     }
     func loadChatGPTAccounts(forceCatalogRefresh: Bool = false) async {
-        guard !demoMode, sessionActive else { return }
+        guard !demoMode, !usesAPIKey, sessionActive else { return }
         guard !offlinePreview else { return }
         do {
             let accounts = try await SIWCAuth.shared.accounts()
-            guard sessionActive else { return }
+            guard sessionActive, !usesAPIKey else { return }
             chatGPTAccounts = accounts
             let active = accounts.first(where: { $0.active && $0.authorized })?.id
             if catalogAccountID != active {
@@ -677,6 +869,7 @@ final class AppModel: ObservableObject {
                 if active != nil { await loadChatGPTModelCatalog(force: forceCatalogRefresh) }
             } else if forceCatalogRefresh { await loadChatGPTModelCatalog(force: true) }
         } catch {
+            guard !usesAPIKey else { return }
             chatGPTAccounts = []; availableChatGPTModels = []; modelCatalogSnapshot = nil
             modelCatalogLease = UUID(); isLoadingModelCatalog = false; catalogAccountID = nil
             signInError = error.localizedDescription; modelCatalogError = error.localizedDescription
@@ -858,6 +1051,8 @@ final class AppModel: ObservableObject {
                 responsesURL: onlyRouting ? currentConfiguration.responsesURL : responsesURLDraft,
                 routingTable: table,
                 advisorRoute: advisor,
+                upstreamMode: currentConfiguration.upstreamMode,
+                inactiveRouting: currentConfiguration.inactiveRouting,
                 pendingToolTurnTTLSeconds: currentConfiguration.pendingToolTurnTTLSeconds,
                 advisorContextMessageLimit: currentConfiguration.advisorContextMessageLimit,
                 gatewayAuthToken: currentConfiguration.gatewayAuthToken,
@@ -884,7 +1079,7 @@ final class AppModel: ObservableObject {
     }
 
     func refreshTokenNow() async {
-        guard !demoMode else { return }
+        guard !demoMode, !usesAPIKey else { return }
         guard !offlinePreview else { return }
         guard !isRefreshingToken else { return }
         isRefreshingToken = true
@@ -927,7 +1122,17 @@ final class AppModel: ObservableObject {
         mappingSaveTask?.cancel(); mappingEditGeneration += 1
         mappingSaveStatus = "Restored saved mapping"; routingSaveError = nil
         let configuration = configurationStore.loadOrCreate()
-        currentConfiguration = configuration
+        if configuration.upstreamMode != currentConfiguration.upstreamMode {
+            Task {
+                await pauseForUpstreamChange()
+                upstreamPane = configuration.upstreamMode
+                resetUpstreamCatalog()
+                syncDrafts(configuration)
+                await replaceDaemon(with: configuration, restartIfRunning: false)
+                await loadUpstreamAccounts()
+            }
+            return
+        }
         applyConfigurationStatus(configuration)
         syncDrafts(configuration)
         if !offlinePreview && !demoMode { refreshLaunchAtLogin() }
@@ -1000,6 +1205,8 @@ final class AppModel: ObservableObject {
                     responsesURL: responsesURL,
                     routingTable: updatedTable,
                     advisorRoute: updatedAdvisor,
+                    upstreamMode: currentConfiguration.upstreamMode,
+                    inactiveRouting: currentConfiguration.inactiveRouting,
                     gatewayAuthToken: currentConfiguration.gatewayAuthToken,
                     gatewayAuthHeader: currentConfiguration.gatewayAuthHeader,
                     subscriptionAuthFilePath: subscriptionAuthFilePath,
@@ -1027,6 +1234,8 @@ final class AppModel: ObservableObject {
                 responsesURL: currentConfiguration.responsesURL,
                 routingTable: currentConfiguration.routingTable,
                 advisorRoute: currentConfiguration.advisorRoute,
+                upstreamMode: currentConfiguration.upstreamMode,
+                inactiveRouting: currentConfiguration.inactiveRouting,
                 gatewayAuthToken: currentConfiguration.gatewayAuthToken,
                 gatewayAuthHeader: currentConfiguration.gatewayAuthHeader,
                 subscriptionAuthFilePath: path,
@@ -1048,7 +1257,7 @@ final class AppModel: ObservableObject {
         }
         currentConfiguration = configuration
         applyConfigurationStatus(configuration)
-        daemon = GatewayDaemon(configuration: configuration, auth: subscriptionRefresherFactory(URL(fileURLWithPath: configuration.subscriptionAuthFilePath), configuration.subscriptionAuthBookmarkData), demo: demoMode)
+        daemon = GatewayDaemon(configuration: configuration, auth: subscriptionRefresherFactory(URL(fileURLWithPath: configuration.subscriptionAuthFilePath), configuration.subscriptionAuthBookmarkData), demo: demoMode, apiKeySession: apiKeySession)
         if restartIfRunning {
             do {
                 try await daemon.start()
@@ -1061,8 +1270,9 @@ final class AppModel: ObservableObject {
 
     private func refreshSnapshot(runningText: String) async {
         guard !offlinePreview, sessionActive else { return }
-        let snapshot = await daemon.snapshot()
-        guard sessionActive else { return }
+        let observedDaemon = daemon
+        let snapshot = await observedDaemon.snapshot()
+        guard sessionActive, observedDaemon === daemon else { return }
         daemonState = snapshot.daemonState
         endpoint = "http://\(snapshot.host):\(snapshot.port)"
         statusText = runningText
@@ -1071,7 +1281,7 @@ final class AppModel: ObservableObject {
         configurationPath = snapshot.configurationPath
         configurationWarning = snapshot.configurationWarning
         subscriptionAuthFilePath = snapshot.subscriptionAuthFilePath
-        authState = snapshot.authState
+        authState = usesAPIKey && apiKeyRejected ? .authorizationRequired : snapshot.authState
         gatewayTokenText = "Configured · hidden"
         traceStageCounts = snapshot.traceDiagnostics.recentStageCounts
         recentFunctionCallNames = snapshot.traceDiagnostics.recentFunctionCallNames
@@ -1100,7 +1310,10 @@ final class AppModel: ObservableObject {
             lastLatencyMilliseconds = traffic.lastLatencyMilliseconds
             recentErrorReasons = traffic.lastError.map { [$0] } ?? []
         }
-        if snapshot.chatGPTAuthenticated {
+        if usesAPIKey {
+            authText = apiKeyRejected ? (apiKeyError ?? "OpenAI API key rejected")
+                : snapshot.authError ?? "OpenAI API key configured"
+        } else if snapshot.chatGPTAuthenticated {
             authText = "ChatGPT auth ready (\(snapshot.accountIDSuffix ?? "unknown"))"
         } else {
             authText = snapshot.authError ?? "ChatGPT auth missing"
@@ -1216,8 +1429,13 @@ final class AppModel: ObservableObject {
         case .authorizationRequired, .bookmarkResolutionFailed,
              .authFileMissing, .authFileUnreadable, .authFileInvalid,
              .missingAccessToken, .missingAccountID:
-            statusText = "Fix upstream auth before \(action)"
-            beginChatGPTSignIn()
+            if usesAPIKey {
+                settingsTab = .upstream
+                statusText = "Verify an OpenAI API key before \(action)"
+            } else {
+                statusText = "Fix upstream auth before \(action)"
+                beginChatGPTSignIn()
+            }
         case .unknownFailure:
             statusText = "Resolve upstream auth failure before \(action)"
             refresh()
@@ -1267,7 +1485,8 @@ extension AppModel {
         let route = ModelRoute(upstreamModel: state == "retired" ? "retired-model" : "gpt-6-luna", reasoningEffort: state == "unsupported" ? "ultra" : "low", textVerbosity: "low")
         let config = RouterConfiguration(host: "127.0.0.1", port: 4317, healthPath: "/health", messagesPath: "/v1/messages", countTokensPath: "/v1/messages/count_tokens", responsesURL: "https://api.openai.com/v1/responses", routingTable: ModelRoutingTable(rules: [], fallback: route, singleModelMode: false), advisorRoute: route, gatewayAuthToken: "fixture-only-not-a-credential", gatewayAuthHeader: "x-mb-token", subscriptionAuthFilePath: "/tmp/claudex-ui/fixture-auth-unused", configurationPath: "/tmp/claudex-ui/fixture-config-unused", configurationWarning: nil)
         let catalog = SIWCModelCatalog(directory: URL(fileURLWithPath: "/tmp/claudex-ui/catalog-fixture"), loader: { throw SIWCError.remote("Fixture catalog unavailable. Try refreshing.") })
-        let model = AppModel(configurationStore: storeFactory?(config) ?? PreviewConfigurationStore(config), modelCatalog: catalog, automaticallyLoadCatalog: false, offlinePreview: true)
+        let fixtureConfig = state == "apiKeyVerified" ? config.selectingUpstream(.openAIAPIKey) : config
+        let model = AppModel(configurationStore: storeFactory?(fixtureConfig) ?? PreviewConfigurationStore(fixtureConfig), modelCatalog: catalog, automaticallyLoadCatalog: false, offlinePreview: true)
         model.tracePath = "/tmp/claudex-ui/fixture-trace-unused"
         model.traffic = traffic
         model.authState = .ready; model.authText = "ChatGPT connected"; model.statusText = "Gateway paused"
@@ -1282,6 +1501,15 @@ extension AppModel {
         let snapshot = try! JSONDecoder().decode(SIWCModelCatalogSnapshot.self, from: Data(json.utf8))
         model.modelCatalogSnapshot = snapshot; model.availableChatGPTModels = snapshot.models
         switch state {
+        case "apiKeyEntry":
+            model.upstreamPane = .openAIAPIKey
+        case "apiKeyVerified":
+            let apiCatalogJSON = """
+            {"accountID":"openai-api:fixture","fetchedAt":\(Date().timeIntervalSinceReferenceDate),"models":[{"id":"gpt-6-luna","label":"gpt-6-luna","accountID":"openai-api:fixture","details":{"supported_reasoning_levels":[{"effort":"none"},{"effort":"low"}]}}]}
+            """
+            model.apiKeyAccountID = "openai-api:fixture"
+            model.installCatalog(try! JSONDecoder().decode(SIWCModelCatalogSnapshot.self, from: Data(apiCatalogJSON.utf8)))
+            model.authText = "OpenAI API key configured"
         case "signedOut": model.chatGPTAccounts = []; model.authState = .authorizationRequired; model.modelCatalogSnapshot = nil; model.availableChatGPTModels = []
         case "signingIn": model.chatGPTAccounts = []; model.authState = .authorizationRequired; model.modelCatalogSnapshot = nil; model.availableChatGPTModels = []; model.isSigningIn = true
         case "authError": model.chatGPTAccounts = []; model.authState = .authorizationRequired; model.modelCatalogSnapshot = nil; model.availableChatGPTModels = []; model.signInError = "Connection was interrupted. Connect ChatGPT to try again."
@@ -1325,9 +1553,12 @@ struct ContentView: View {
     }
     private func number(_ value: Int) -> String { value.formatted(.number.notation(.compactName)) }
     private var error: String? {
-        if let value = model.signInError ?? model.tokenRefreshError ?? model.doctorSnapshot?.authError { return value }
+        let connectionError = model.usesAPIKey ? model.apiKeyError : model.signInError ?? model.tokenRefreshError
+        if let value = connectionError ?? model.doctorSnapshot?.authError { return value }
         if model.statusText.hasPrefix("Failed") { return model.statusText }
-        if !model.isUpstreamReady { return model.isSigningIn ? "Connecting ChatGPT…" : "ChatGPT connection needed" }
+        if !model.isUpstreamReady {
+            return model.usesAPIKey ? "OpenAI API key needed" : model.isSigningIn ? "Connecting ChatGPT…" : "ChatGPT connection needed"
+        }
         if !model.daemonIsRunning, let value = model.savedRoutingCatalogError { return value }
         return nil
     }

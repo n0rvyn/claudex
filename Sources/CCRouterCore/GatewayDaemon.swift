@@ -7,12 +7,17 @@ public actor GatewayDaemon {
     private var server: LocalHTTPServer?
     private var startedAt: Date?
 
-    public init(configuration: RouterConfiguration = RouterConfiguration(), auth: any SubscriptionSessionProviding = SIWCAuth.shared, demo: Bool = false) {
+    public init(configuration: RouterConfiguration = RouterConfiguration(), auth: any SubscriptionSessionProviding = SIWCAuth.shared, demo: Bool = false,
+                apiKeySession: OpenAIAPIKeySession = OpenAIAPIKeySession()) {
         self.configuration = configuration
         self.traceLogger = demo ? TraceLogger(fileURL: URL(fileURLWithPath: configuration.configurationPath).deletingLastPathComponent().appendingPathComponent("demo-trace.jsonl")) : .shared
         let replay = SIWCReplayStore(directory: URL(fileURLWithPath: configuration.configurationPath).deletingLastPathComponent().appendingPathComponent("Replay"))
         if demo {
             self.bridge = SIWCBridge(configuration: configuration, auth: DemoGatewaySession(), client: DemoResponsesClient(), replayStore: replay, simulation: true, catalogProvider: { _ in DemoGateway.catalog() })
+        } else if configuration.upstreamMode == .openAIAPIKey {
+            self.bridge = SIWCBridge(configuration: configuration, auth: apiKeySession,
+                                     client: ResponsesClient(redactUpstreamErrors: true), replayStore: replay,
+                                     apiKeySession: apiKeySession)
         } else {
             self.bridge = SIWCBridge(configuration: configuration, auth: auth, replayStore: replay)
         }
@@ -79,6 +84,7 @@ public actor GatewayDaemon {
             pendingToolTurnsCount: await bridge.pendingToolTurnsCount()
         )
         snapshot.traffic = await bridge.trafficSnapshot()
+        snapshot.upstreamMode = configuration.upstreamMode
         return snapshot
     }
 

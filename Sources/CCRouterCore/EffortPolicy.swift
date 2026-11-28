@@ -70,11 +70,11 @@ public enum EffortPolicy {
             }
             effort = targetDefault
         }
-        guard levels.contains(effort), model.scalarReasoningEfforts.contains(effort) else {
+        guard model.scalarReasoningEfforts.contains(effort) else {
             throw SIWCError.unsupported("effort_target_unsupported: selected target does not support the requested/default effort; no downgrade was applied")
         }
         if let cap = route.maxAllowedEffort {
-            guard let ceiling = levels.firstIndex(of: cap), let index = levels.firstIndex(of: effort) else {
+            guard let ceiling = levels.firstIndex(of: cap), let index = effort == "none" ? -1 : levels.firstIndex(of: effort) else {
                 throw SIWCError.unsupported("effort_cap_invalid: choose an explicit scalar maximum")
             }
             guard index <= ceiling else {

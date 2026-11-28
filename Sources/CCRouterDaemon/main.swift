@@ -20,7 +20,9 @@ struct CCRouterDaemonMain {
             await TraceLogger.shared.setFileOverride(url)
         }
 
-        let daemon = GatewayDaemon()
+        let daemon = GatewayDaemon(apiKeySession: OpenAIAPIKeySession(
+            environmentKey: ProcessInfo.processInfo.environment["CC_ROUTER_OPENAI_API_KEY"]
+        ))
         do {
             try await daemon.start()
             let snapshot = await daemon.snapshot()

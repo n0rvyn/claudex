@@ -48,6 +48,8 @@ public struct RouterConfigurationStore {
                 responsesURL: nil,
                 routingTable: nil,
                 advisorRoute: nil,
+                upstreamMode: nil,
+                inactiveRouting: nil,
                 executorModel: nil,
                 advisorModel: nil,
                 gatewayAuthToken: nil,
@@ -98,6 +100,8 @@ public struct RouterConfigurationStore {
                 responsesURL: configuration.responsesURL,
                 routingTable: configuration.routingTable,
                 advisorRoute: configuration.advisorRoute,
+                upstreamMode: configuration.upstreamMode,
+                inactiveRouting: configuration.inactiveRouting,
                 executorModel: nil,   // do not write legacy keys to disk
                 advisorModel: nil,
                 gatewayAuthToken: configuration.gatewayAuthToken,
@@ -132,6 +136,8 @@ public struct RouterConfigurationStore {
                 responsesURL: configuration.responsesURL,
                 routingTable: configuration.routingTable,
                 advisorRoute: configuration.advisorRoute,
+                upstreamMode: configuration.upstreamMode,
+                inactiveRouting: configuration.inactiveRouting,
                 pendingToolTurnTTLSeconds: configuration.pendingToolTurnTTLSeconds,
                 advisorContextMessageLimit: configuration.advisorContextMessageLimit,
                 gatewayAuthToken: makeGatewayToken(),
@@ -156,7 +162,7 @@ public struct RouterConfigurationStore {
         let warnings = [homeWarning, locationWarning, writeWarning].compactMap { $0 }.joined(separator: " ")
 
         let routingTable: ModelRoutingTable
-        if let envExec = environment["CC_ROUTER_EXECUTOR_MODEL"] {
+        if stored.upstreamMode != .openAIAPIKey, let envExec = environment["CC_ROUTER_EXECUTOR_MODEL"] {
             // env override: replace only the fallback upstreamModel, keep stored.rules intact.
             let baseRules = stored.routingTable?.rules ?? []
             routingTable = ModelRoutingTable(
@@ -180,7 +186,7 @@ public struct RouterConfigurationStore {
         }
 
         let advisorRoute: ModelRoute
-        if let envAdv = environment["CC_ROUTER_ADVISOR_MODEL"] {
+        if stored.upstreamMode != .openAIAPIKey, let envAdv = environment["CC_ROUTER_ADVISOR_MODEL"] {
             advisorRoute = ModelRoute(upstreamModel: envAdv, reasoningEffort: "xhigh", textVerbosity: "low")
         } else if let route = stored.advisorRoute {
             advisorRoute = route
@@ -198,6 +204,8 @@ public struct RouterConfigurationStore {
             responsesURL: "https://api.openai.com/v1/responses",
             routingTable: routingTable,
             advisorRoute: advisorRoute,
+            upstreamMode: stored.upstreamMode ?? .chatGPTSubscription,
+            inactiveRouting: stored.inactiveRouting,
             pendingToolTurnTTLSeconds: stored.pendingToolTurnTTLSeconds ?? 1800,
             advisorContextMessageLimit: stored.advisorContextMessageLimit ?? 8,
             gatewayAuthToken: environment["CC_ROUTER_GATEWAY_TOKEN"] ?? stored.gatewayAuthToken ?? makeGatewayToken(),
@@ -230,6 +238,8 @@ public struct RouterConfigurationStore {
         let routingTable: ModelRoutingTable
         if let table = configuration.routingTable {
             routingTable = table
+        } else if configuration.upstreamMode == .openAIAPIKey {
+            routingTable = UpstreamRouting.unconfiguredAPI.table
         } else if let legacyExec = configuration.executorModel ?? environment["CC_ROUTER_EXECUTOR_MODEL"] {
             // Legacy migration: preserve single-rule shape.
             routingTable = ModelRoutingTable(
@@ -244,6 +254,8 @@ public struct RouterConfigurationStore {
         let advisorRoute: ModelRoute
         if let route = configuration.advisorRoute {
             advisorRoute = route
+        } else if configuration.upstreamMode == .openAIAPIKey {
+            advisorRoute = UpstreamRouting.unconfiguredAPI.advisor
         } else if let legacyAdvisor = configuration.advisorModel ?? environment["CC_ROUTER_ADVISOR_MODEL"] {
             advisorRoute = ModelRoute(upstreamModel: legacyAdvisor, reasoningEffort: "xhigh", textVerbosity: "low")
         } else {
@@ -259,6 +271,8 @@ public struct RouterConfigurationStore {
             responsesURL: "https://api.openai.com/v1/responses",
             routingTable: routingTable,
             advisorRoute: advisorRoute,
+            upstreamMode: configuration.upstreamMode,
+            inactiveRouting: configuration.inactiveRouting,
             executorModel: nil,   // strip legacy keys on write
             advisorModel: nil,
             gatewayAuthToken: configuration.gatewayAuthToken ?? environment["CC_ROUTER_GATEWAY_TOKEN"] ?? makeGatewayToken(),
@@ -334,6 +348,8 @@ private struct StoredConfiguration: Codable {
     // New keys (canonical — always written).
     let routingTable: ModelRoutingTable?
     let advisorRoute: ModelRoute?
+    let upstreamMode: UpstreamMode?
+    let inactiveRouting: UpstreamRouting?
     // Legacy keys (read-only for migration from old config.json files).
     let executorModel: String?
     let advisorModel: String?

@@ -8,6 +8,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var endpoint = "http://127.0.0.1:4317"
     @Published private(set) var statusText = "Daemon stopped"
     @Published private(set) var authText = "Auth unknown"
+    @Published private(set) var usesAPIKey = false
     @Published private(set) var gatewayTokenText = "Token unknown"
     @Published private(set) var configurationPath = ""
     @Published private(set) var configurationWarning: String?
@@ -103,7 +104,10 @@ final class AppModel: ObservableObject {
         recentFunctionCallNames = snapshot.traceDiagnostics.recentFunctionCallNames
         recentConnectorNames = snapshot.traceDiagnostics.recentConnectorNames
         recentRejectedPaths = snapshot.traceDiagnostics.recentRejectedPaths
-        if snapshot.chatGPTAuthenticated {
+        usesAPIKey = snapshot.upstreamMode == .openAIAPIKey
+        if usesAPIKey {
+            authText = snapshot.authError ?? "OpenAI API key configured"
+        } else if snapshot.chatGPTAuthenticated {
             authText = "ChatGPT auth ready (\(snapshot.accountIDSuffix ?? "unknown"))"
         } else {
             authText = snapshot.authError ?? "ChatGPT auth missing"
@@ -113,6 +117,7 @@ final class AppModel: ObservableObject {
 
     private func refreshLocalConfiguration() {
         let configuration = configurationStore.loadOrCreate()
+        usesAPIKey = configuration.upstreamMode == .openAIAPIKey
         endpoint = configuration.endpoint
         envSnippet = configuration.claudeEnvironmentSnippet
         configurationPath = configuration.configurationPath
@@ -163,7 +168,9 @@ struct CCRouterApp: App {
                 }
 
                 HStack {
-                    Button("Continue with ChatGPT") { model.beginChatGPTSignIn() }
+                    if !model.usesAPIKey {
+                        Button("Continue with ChatGPT") { model.beginChatGPTSignIn() }
+                    }
                     Button("Start Daemon") {
                         model.startDaemon()
                     }
@@ -216,9 +223,11 @@ struct CCRouterApp: App {
                     Text("Config: \(model.configurationPath)")
                         .font(.footnote)
                         .textSelection(.enabled)
-                    Text("Subscription auth: \(model.subscriptionAuthFilePath)")
-                        .font(.footnote)
-                        .textSelection(.enabled)
+                    if !model.usesAPIKey {
+                        Text("Subscription auth: \(model.subscriptionAuthFilePath)")
+                            .font(.footnote)
+                            .textSelection(.enabled)
+                    }
                     Text("Trace: \(model.tracePath)")
                         .font(.footnote)
                         .textSelection(.enabled)
@@ -290,9 +299,11 @@ struct CCRouterApp: App {
                 Text("Config path: \(model.configurationPath)")
                     .font(.system(.footnote, design: .monospaced))
                     .textSelection(.enabled)
-                Text("Subscription auth: \(model.subscriptionAuthFilePath)")
-                    .font(.system(.footnote, design: .monospaced))
-                    .textSelection(.enabled)
+                if !model.usesAPIKey {
+                    Text("Subscription auth: \(model.subscriptionAuthFilePath)")
+                        .font(.system(.footnote, design: .monospaced))
+                        .textSelection(.enabled)
+                }
                 Text("Trace path: \(model.tracePath)")
                     .font(.system(.footnote, design: .monospaced))
                     .textSelection(.enabled)

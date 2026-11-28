@@ -31,7 +31,7 @@ public struct SIWCModelCatalogSnapshot: Codable, Sendable {
         }
         if followClientEffort {
             let defaultEffort = route.defaultClientEffort ?? model.details.string("default_reasoning_level")
-            guard let defaultEffort, EffortPolicy.levels.contains(defaultEffort), model.scalarReasoningEfforts.contains(defaultEffort) else {
+            guard let defaultEffort, model.scalarReasoningEfforts.contains(defaultEffort) else {
                 return "Choose a supported missing-effort default or refresh verified target default metadata."
             }
             if let cap = route.maxAllowedEffort, !EffortPolicy.levels.contains(cap) {
@@ -143,7 +143,7 @@ public extension SIWCModelSummary {
             return effort
         }
     }
-    var scalarReasoningEfforts: [String] { reasoningEfforts.filter { EffortPolicy.levels.contains($0) } }
+    var scalarReasoningEfforts: [String] { reasoningEfforts.filter { EffortPolicy.levels.contains($0) || ($0 == "none" && accountID.hasPrefix("openai-api:")) } }
     var capabilitySummary: String {
         var entries: [String] = []
         if let parallel = details.bool("supports_parallel_tool_calls") { entries.append("Parallel tool calls: " + (parallel ? "Yes" : "No")) }

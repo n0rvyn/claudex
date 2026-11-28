@@ -12,21 +12,24 @@ public struct ResponsesHTTPError: Error, LocalizedError, Sendable {
 public actor ResponsesClient {
     private let session: URLSession
     private let endpoint: URL
+    private let redactUpstreamErrors: Bool
     private var activeRequests: [UUID: URLSessionTask] = [:]
 
-    public init(endpoint: URL = URL(string: "https://api.openai.com/v1/responses")!) {
+    public init(endpoint: URL = URL(string: "https://api.openai.com/v1/responses")!, redactUpstreamErrors: Bool = false) {
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = 120
         configuration.timeoutIntervalForResource = 300
         self.session = URLSession(configuration: configuration, delegate: SIWCNoRedirects(), delegateQueue: nil)
         self.endpoint = endpoint
+        self.redactUpstreamErrors = redactUpstreamErrors
     }
 
     /// Constructs a ResponsesClient with a custom URLSession — intended for
     /// test-only injection of URLProtocol stubs (e.g. MockSSEProtocol).
-    public init(session: URLSession, endpoint: URL = URL(string: "https://api.openai.com/v1/responses")!) {
+    public init(session: URLSession, endpoint: URL = URL(string: "https://api.openai.com/v1/responses")!, redactUpstreamErrors: Bool = false) {
         self.session = session
         self.endpoint = endpoint
+        self.redactUpstreamErrors = redactUpstreamErrors
     }
 
     // MARK: - Streaming API (new)
@@ -65,7 +68,7 @@ public actor ResponsesClient {
         guard (200..<300).contains(httpResponse.statusCode) else {
             let bodyString = await Self.drainErrorBody(bytes)
             bytes.task.cancel()
-            throw ResponsesHTTPError(statusCode: httpResponse.statusCode, body: bodyString)
+            throw ResponsesHTTPError(statusCode: httpResponse.statusCode, body: redactUpstreamErrors ? Self.safeErrorBody(status: httpResponse.statusCode, body: bodyString) : bodyString)
         }
 
         let upstream = bytes.task
@@ -74,6 +77,23 @@ public actor ResponsesClient {
             upstream.cancel()
             Task { await removeRequest(requestID, task: upstream) }
         })
+    }
+
+    private nonisolated static func safeErrorBody(status: Int, body: String) -> String {
+        // Authentication errors can echo a supplied key or a fragment of it.
+        let error = (try? JSONDecoder().decode(JSONObject.self, from: Data(body.utf8)))?.object("error")
+        if let code = error?.string("code"),
+           ["context_length_exceeded", "prompt_too_long"].contains(code) {
+            return #"{"error":{"code":"\#(code)"}}"#
+        }
+        switch status {
+        case 401: return "OpenAI did not accept the API key."
+        case 403: return "The API key does not have permission to run this request."
+        case 404: return "The configured model is unavailable through this API key."
+        case 429 where error?.string("code") == "insufficient_quota": return "The API project has insufficient quota."
+        case 429: return "The API project is rate limited."
+        default: return "OpenAI rejected the API request. Check the model and its settings."
+        }
     }
 
     /// Foundation AsyncBytes.lines drops empty lines on macOS. SSE frame boundaries

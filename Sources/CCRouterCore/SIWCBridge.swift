@@ -2,11 +2,12 @@ import Foundation
 import CryptoKit
 
 /// Model-only bridge: all client tools are emitted to Claude Code for execution.
-/// No tool executor, Codex subprocess, or API-key fallback exists in this module.
+/// The gateway selects one credential provider before creating the bridge.
 public actor SIWCBridge {
     public typealias CatalogProvider = @Sendable (String) async throws -> SIWCModelCatalogSnapshot
     private let catalogProvider: CatalogProvider
     private let simulation: Bool
+    private let apiKeySession: OpenAIAPIKeySession?
     private var routing: ModelRoutingTable
     private var configuredAdvisorRoute: ModelRoute
     private let auth: any SubscriptionSessionProviding
@@ -20,9 +21,11 @@ public actor SIWCBridge {
                 client: any ResponsesStreamingClient = ResponsesClient(endpoint: URL(string: "https://api.openai.com/v1/responses")!),
                 counter: any AnthropicInputTokenCounting = AnthropicInputTokenCounter(), replayStore: SIWCReplayStore = SIWCReplayStore(),
                 simulation: Bool = false,
+                apiKeySession: OpenAIAPIKeySession? = nil,
                 catalogProvider: @escaping CatalogProvider = { try await SIWCModelCatalog().runtimeSnapshot(accountID: $0) }) {
         self.catalogProvider = catalogProvider
         self.simulation = simulation
+        self.apiKeySession = apiKeySession
         let traffic = SIWCTraffic(directory: replayStore.directory)
         self.traffic = traffic
         self.client = TrafficResponsesClient(base: client, traffic: traffic, role: "executor")
@@ -41,7 +44,7 @@ public actor SIWCBridge {
     public func doctorStatus() async -> BridgeDoctorStatus {
         do {
             _ = try await auth.loadCurrent()
-            return BridgeDoctorStatus(authState: .ready, chatGPTAuthenticated: !simulation, accountIDSuffix: nil,
+            return BridgeDoctorStatus(authState: .ready, chatGPTAuthenticated: !simulation && apiKeySession == nil, accountIDSuffix: nil,
                 authError: nil, lastRefresh: nil, hasRefreshToken: false, accessTokenPreview: nil)
         } catch {
             return BridgeDoctorStatus(authState: .authorizationRequired, chatGPTAuthenticated: false,
@@ -94,6 +97,10 @@ public actor SIWCBridge {
             var payload = try Self.payload(input, route: route)
             let advisor = try Self.effectiveTools(input).first(where: { $0.string("type") == "advisor_20260301" }).map(SIWCAdvisor.init)
             let advisorRoute = advisor == nil ? nil : (pinnedAdvisorRoute ?? configuredAdvisorRoute)
+            if let apiKeySession, let advisorRoute {
+                let catalog = try await apiKeySession.modelCatalog(for: credentials)
+                if let error = catalog.validationError(for: advisorRoute) { throw OpenAIAPIKeyError.route(error) }
+            }
             let allowedTools = Self.functionNames(payload)
             var items: [JSONValue] = []
             for index in input.messages.indices {
@@ -171,7 +178,9 @@ public actor SIWCBridge {
             await traffic.gatewayFinished(id: observationID, started: observationStarted, failed: !(error is CancellationError), cancelled: error is CancellationError)
             let status: Int
             switch error {
-            case SIWCError.signInRequired, SIWCError.permissionRequired, SIWCError.invalidIdentity: status = 401
+            case SIWCError.signInRequired, SIWCError.permissionRequired, SIWCError.invalidIdentity,
+                 OpenAIAPIKeyError.missing, OpenAIAPIKeyError.invalid: status = 401
+            case OpenAIAPIKeyError.denied: status = 403
             case let http as ResponsesHTTPError: status = http.statusCode
             default: status = 400
             }
@@ -205,9 +214,15 @@ public actor SIWCBridge {
             // Finish the saved turn at its original effort; resolve current policy
             // again when a new user turn starts.
         }
+        let apiCatalog = try await apiKeySession?.modelCatalog(for: credentials)
         if !pinned, policy.allowClientEffort == true {
+            let catalog: SIWCModelCatalogSnapshot
+            if let apiCatalog { catalog = apiCatalog }
+            else { catalog = try await catalogProvider(credentials.accountID) }
             route = try EffortPolicy.resolve(route: route, requested: effort, thinking: input.thinking,
-                                            catalog: await catalogProvider(credentials.accountID), accountID: credentials.accountID)
+                                            catalog: catalog, accountID: credentials.accountID)
+        } else if let error = apiCatalog?.validationError(for: route) {
+            throw OpenAIAPIKeyError.route(error)
         }
         await ClassifierDiagnostics.effortResolution(requested: effort, route: route, follow: policy.allowClientEffort == true, pinned: pinned)
         return (route, advisor)

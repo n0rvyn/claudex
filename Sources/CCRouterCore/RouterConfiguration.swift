@@ -1,5 +1,15 @@
 import Foundation
 
+public struct UpstreamRouting: Codable, Sendable, Equatable {
+    public let table: ModelRoutingTable
+    public let advisor: ModelRoute
+
+    static let unconfiguredAPI = Self(
+        table: .init(rules: [], fallback: .init(upstreamModel: "", reasoningEffort: "", textVerbosity: ""), singleModelMode: true),
+        advisor: .init(upstreamModel: "", reasoningEffort: "", textVerbosity: "")
+    )
+}
+
 public struct RouterConfiguration: Codable, Sendable, Equatable {
     public let host: String
     public let port: Int
@@ -9,6 +19,8 @@ public struct RouterConfiguration: Codable, Sendable, Equatable {
     public let responsesURL: String
     public let routingTable: ModelRoutingTable
     public let advisorRoute: ModelRoute
+    public let upstreamMode: UpstreamMode
+    public let inactiveRouting: UpstreamRouting?
     public let pendingToolTurnTTLSeconds: Int
     public let advisorContextMessageLimit: Int
     public let gatewayAuthToken: String
@@ -34,6 +46,8 @@ public struct RouterConfiguration: Codable, Sendable, Equatable {
         responsesURL: String,
         routingTable: ModelRoutingTable,
         advisorRoute: ModelRoute,
+        upstreamMode: UpstreamMode = .chatGPTSubscription,
+        inactiveRouting: UpstreamRouting? = nil,
         pendingToolTurnTTLSeconds: Int = 1800,
         advisorContextMessageLimit: Int = 8,
         gatewayAuthToken: String,
@@ -51,6 +65,8 @@ public struct RouterConfiguration: Codable, Sendable, Equatable {
         self.responsesURL = responsesURL
         self.routingTable = routingTable
         self.advisorRoute = advisorRoute
+        self.upstreamMode = upstreamMode
+        self.inactiveRouting = inactiveRouting
         self.pendingToolTurnTTLSeconds = pendingToolTurnTTLSeconds
         self.advisorContextMessageLimit = advisorContextMessageLimit
         self.gatewayAuthToken = gatewayAuthToken
@@ -118,7 +134,7 @@ public struct RouterConfiguration: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case host, port, healthPath, messagesPath, countTokensPath, responsesURL
-        case routingTable, advisorRoute
+        case routingTable, advisorRoute, upstreamMode, inactiveRouting
         case pendingToolTurnTTLSeconds, advisorContextMessageLimit
         case executorModel, advisorModel
         case gatewayAuthToken, gatewayAuthHeader
@@ -152,6 +168,8 @@ public struct RouterConfiguration: Codable, Sendable, Equatable {
             advisorRoute = ModelRoute(upstreamModel: legacyAdvisor, reasoningEffort: "xhigh", textVerbosity: "low")
         }
 
+        upstreamMode = try c.decodeIfPresent(UpstreamMode.self, forKey: .upstreamMode) ?? .chatGPTSubscription
+        inactiveRouting = try c.decodeIfPresent(UpstreamRouting.self, forKey: .inactiveRouting)
         pendingToolTurnTTLSeconds = try c.decodeIfPresent(Int.self, forKey: .pendingToolTurnTTLSeconds) ?? 1800
         advisorContextMessageLimit = try c.decodeIfPresent(Int.self, forKey: .advisorContextMessageLimit) ?? 8
 
@@ -173,6 +191,8 @@ public struct RouterConfiguration: Codable, Sendable, Equatable {
         try c.encode(responsesURL, forKey: .responsesURL)
         try c.encode(routingTable, forKey: .routingTable)
         try c.encode(advisorRoute, forKey: .advisorRoute)
+        try c.encode(upstreamMode, forKey: .upstreamMode)
+        try c.encodeIfPresent(inactiveRouting, forKey: .inactiveRouting)
         try c.encode(pendingToolTurnTTLSeconds, forKey: .pendingToolTurnTTLSeconds)
         try c.encode(advisorContextMessageLimit, forKey: .advisorContextMessageLimit)
         try c.encode(gatewayAuthToken, forKey: .gatewayAuthToken)
@@ -185,6 +205,21 @@ public struct RouterConfiguration: Codable, Sendable, Equatable {
     }
 
     // MARK: - Helpers
+
+    public func selectingUpstream(_ mode: UpstreamMode) -> Self {
+        guard mode != upstreamMode else { return self }
+        let routing = inactiveRouting ?? (mode == .openAIAPIKey ? .unconfiguredAPI :
+            UpstreamRouting(table: .defaultTable, advisor: ModelRoutingTable.defaultAdvisorRoute))
+        return Self(host: host, port: port, healthPath: healthPath, messagesPath: messagesPath,
+                    countTokensPath: countTokensPath, responsesURL: responsesURL,
+                    routingTable: routing.table, advisorRoute: routing.advisor, upstreamMode: mode,
+                    inactiveRouting: UpstreamRouting(table: routingTable, advisor: advisorRoute),
+                    pendingToolTurnTTLSeconds: pendingToolTurnTTLSeconds,
+                    advisorContextMessageLimit: advisorContextMessageLimit, gatewayAuthToken: gatewayAuthToken,
+                    gatewayAuthHeader: gatewayAuthHeader, subscriptionAuthFilePath: subscriptionAuthFilePath,
+                    subscriptionAuthBookmarkData: subscriptionAuthBookmarkData, configurationPath: configurationPath,
+                    configurationWarning: configurationWarning)
+    }
 
     public var endpoint: String {
         "http://\(host):\(port)"
