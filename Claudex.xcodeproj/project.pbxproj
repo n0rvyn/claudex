@@ -437,7 +437,7 @@
 				ENABLE_USER_SELECTED_FILES = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Claudex/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = Claudex;
+				INFOPLIST_KEY_CFBundleDisplayName = "Sub Proxy";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -483,7 +483,7 @@
 				ENABLE_USER_SELECTED_FILES = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Claudex/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = Claudex;
+				INFOPLIST_KEY_CFBundleDisplayName = "Sub Proxy";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
