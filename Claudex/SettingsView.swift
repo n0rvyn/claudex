@@ -71,6 +71,10 @@ private struct SettingsFooter: View {
                 .foregroundStyle(MBColor.inkDim)
                 .lineLimit(1)
                 .truncationMode(.tail)
+            Text("Billing · \(model.billingSourceName)")
+                .font(MBFont.captionB)
+                .foregroundStyle(MBColor.inkMid)
+                .fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: 8)
             Text(model.appVersion)
                 .font(MBFont.monoSmall)
@@ -90,8 +94,7 @@ private struct SettingsFooter: View {
 
     private var statusLine: String {
         if model.requiresAuthAttention { return model.authActionTitle }
-        if !model.daemonIsRunning { return "Gateway paused" }
-        return "Gateway running · \(model.upstreamDisplayName)"
+        return model.daemonIsRunning ? "Gateway running" : "Gateway paused"
     }
 }
 
@@ -700,8 +703,10 @@ private struct OpenAIKeySettings: View {
                     Button("Remove") { Task { await model.removeAPIKey() } }
                 }
             }
-            Text("Requests use your OpenAI API billing.")
-                .font(MBFont.caption).foregroundStyle(MBColor.inkDim)
+            if !model.usesAPIKey {
+                Text("Save & verify to switch to OpenAI API billing.")
+                    .font(MBFont.caption).foregroundStyle(MBColor.inkDim)
+            }
             if model.isChangingUpstream {
                 ProgressView().controlSize(.small).accessibilityLabel("Updating connection")
             }

@@ -414,13 +414,9 @@ final class AppModel: ObservableObject {
         endpoint.replacingOccurrences(of: "http://", with: "")
     }
 
-    var upstreamDisplayName: String {
-        if usesAPIKey { return "OpenAI API key" }
-        guard let host = URL(string: currentConfiguration.responsesURL)?.host else { return "Upstream" }
-        if host.contains("chatgpt.com") { return "ChatGPT Codex" }
-        if host.contains("anthropic.com") { return "Anthropic" }
-        if host.contains("openai.com") { return "OpenAI" }
-        return host
+    var billingSourceName: String {
+        if demoMode { return "None (Demo)" }
+        return usesAPIKey ? "OpenAI API key" : "ChatGPT subscription"
     }
 
     var upstreamHostLabel: String {

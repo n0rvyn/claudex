@@ -13,6 +13,7 @@ struct OpenAIKeySettingsTests {
         #expect(model.upstreamPane == .openAIAPIKey)
         #expect(!model.isShowingActiveUpstream)
         #expect(model.currentConfiguration == before)
+        #expect(model.billingSourceName == "ChatGPT subscription")
         #expect(model.modelCatalogUsable)
         await model.selectUpstreamPane(.chatGPTSubscription)
         #expect(model.isShowingActiveUpstream)
@@ -23,6 +24,7 @@ struct OpenAIKeySettingsTests {
         let model = AppModel.visualFixture("apiKeyVerified")
         let initial = model.currentConfiguration
         #expect(model.apiKeyConnectionStatus == "Verified · In use")
+        #expect(model.billingSourceName == "OpenAI API key")
         #expect(!model.canStartDaemon)
         model.fallbackRouteDraft = .init(upstreamModel: "gpt-6-luna", effort: "none", verbosity: "")
         model.advisorRouteDraft = .init(upstreamModel: "gpt-6-luna", effort: "low", verbosity: "")
@@ -31,10 +33,12 @@ struct OpenAIKeySettingsTests {
         let configured = model.currentConfiguration
 
         await model.selectUpstreamPane(.chatGPTSubscription)
+        #expect(model.billingSourceName == "ChatGPT subscription")
         #expect(model.currentConfiguration.routingTable == initial.inactiveRouting?.table)
         #expect(model.currentConfiguration.advisorRoute == initial.inactiveRouting?.advisor)
         #expect(!model.daemonIsRunning)
         await model.selectUpstreamPane(.openAIAPIKey)
+        #expect(model.billingSourceName == "OpenAI API key")
         #expect(model.currentConfiguration.routingTable == configured.routingTable)
         #expect(model.currentConfiguration.advisorRoute == configured.advisorRoute)
         #expect(!model.daemonIsRunning)
