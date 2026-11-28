@@ -40,6 +40,30 @@ struct OpenAIKeySettingsTests {
         #expect(!model.daemonIsRunning)
     }
 
+    @Test func quittingBeforeAutosaveKeepsAPIRoutesOnReopen() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let environment = ["CC_ROUTER_CONFIG_PATH": directory.appendingPathComponent("config.json").path]
+        let store = RouterConfigurationStore(environment: environment)
+        let original = store.loadOrCreate()
+        _ = try store.saveChecked(configuration: original.selectingUpstream(.openAIAPIKey))
+        let model = AppModel.visualFixture("apiKeyVerified") { _ in store }
+        model.enableMappingAutosave()
+        model.fallbackRouteDraft = .init(upstreamModel: "gpt-6-luna", effort: "none", verbosity: "")
+        model.advisorRouteDraft = .init(upstreamModel: "gpt-6-luna", effort: "low", verbosity: "")
+        #expect(model.mappingSaveStatus == "Saving…")
+
+        await model.stopForTermination()
+
+        let reopened = AppModel(configurationStore: RouterConfigurationStore(environment: environment),
+                                automaticallyLoadCatalog: false, offlinePreview: true)
+        #expect(reopened.usesAPIKey)
+        #expect(reopened.fallbackRouteDraft == model.fallbackRouteDraft)
+        #expect(reopened.advisorRouteDraft == model.advisorRouteDraft)
+        #expect(reopened.currentConfiguration.inactiveRouting?.table == original.routingTable)
+        #expect(reopened.currentConfiguration.inactiveRouting?.advisor == original.advisorRoute)
+    }
+
     @Test func renderNativeConnectionStatesForReview() throws {
         guard let path = ProcessInfo.processInfo.environment["CLAUDEX_API_KEY_RENDER_DIR"] else { return }
         let directory = URL(fileURLWithPath: path)

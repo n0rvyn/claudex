@@ -229,8 +229,10 @@ final class AppModel: ObservableObject {
     }
 
     func suspendSession() async {
+        await flushPendingMappingSave()
         sessionActive = false
-        mappingSaveTask?.cancel(); mappingEditGeneration += 1; modelCatalogLease = UUID()
+        cancelPendingMappingSave()
+        modelCatalogLease = UUID()
         if isSigningIn { await chatGPTSignIn.cancel(); isSigningIn = false }
         await daemon.stop()
         daemonState = "stopped"
@@ -686,13 +688,11 @@ final class AppModel: ObservableObject {
     private func activateUpstream(_ mode: UpstreamMode, apiCatalog: SIWCModelCatalogSnapshot? = nil) async throws {
         await pauseForUpstreamChange()
         // Preserve a valid edit that is still waiting for the autosave debounce.
-        if mappingSaveTask != nil, modelCatalogUsable {
-            mappingSaveTask?.cancel()
-            await saveRoutingAndApply(syncSavedDrafts: false, onlyRouting: true)
+        if modelCatalogUsable {
+            await flushPendingMappingSave()
         }
         let saved = try configurationStore.saveVerified(configuration: currentConfiguration.selectingUpstream(mode))
-        mappingSaveTask?.cancel()
-        mappingEditGeneration += 1
+        cancelPendingMappingSave()
         mappingSaveStatus = ""
         routingSaveError = nil
         resetUpstreamCatalog()
@@ -877,7 +877,7 @@ final class AppModel: ObservableObject {
     }
     func selectChatGPTAccount(_ id: String) {
         guard !demoMode else { return }
-        mappingSaveTask?.cancel(); mappingEditGeneration += 1
+        cancelPendingMappingSave()
         mappingSaveStatus = "Refresh models for the selected account before editing"
         if offlinePreview { daemonState = "stopped"; modelCatalogSnapshot = nil; availableChatGPTModels = []; modelCatalogError = "Account changed. Refresh models to continue."; return }
         Task {
@@ -968,17 +968,33 @@ final class AppModel: ObservableObject {
     }
 
     func scheduleMappingSave() {
-        mappingEditGeneration += 1
+        cancelPendingMappingSave()
         let generation = mappingEditGeneration
-        mappingSaveTask?.cancel()
         mappingSaveStatus = "Saving…"
         mappingSaveTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
             guard let self, !Task.isCancelled, generation == self.mappingEditGeneration else { return }
-            await self.saveRoutingAndApply(syncSavedDrafts: false, onlyRouting: true)
-            guard generation == self.mappingEditGeneration else { return }
-            self.mappingSaveStatus = self.routingSaveError == nil ? "Saved" : "Not saved · last saved mapping remains active"
+            await self.savePendingMapping(generation: generation)
         }
+    }
+
+    private func cancelPendingMappingSave() {
+        mappingSaveTask?.cancel()
+        mappingSaveTask = nil
+        mappingEditGeneration += 1
+    }
+
+    private func flushPendingMappingSave() async {
+        guard mappingSaveTask != nil else { return }
+        cancelPendingMappingSave()
+        await savePendingMapping(generation: mappingEditGeneration)
+    }
+
+    private func savePendingMapping(generation: Int) async {
+        mappingSaveTask = nil
+        await saveRoutingAndApply(syncSavedDrafts: false, onlyRouting: true)
+        guard generation == mappingEditGeneration else { return }
+        mappingSaveStatus = routingSaveError == nil ? "Saved" : "Not saved · last saved mapping remains active"
     }
 
     func saveRoutingAndApply(syncSavedDrafts: Bool = true, onlyRouting: Bool = false) async {
@@ -1119,7 +1135,7 @@ final class AppModel: ObservableObject {
     }
 
     func reloadPersistedConfiguration() {
-        mappingSaveTask?.cancel(); mappingEditGeneration += 1
+        cancelPendingMappingSave()
         mappingSaveStatus = "Restored saved mapping"; routingSaveError = nil
         let configuration = configurationStore.loadOrCreate()
         if configuration.upstreamMode != currentConfiguration.upstreamMode {
@@ -1153,6 +1169,7 @@ final class AppModel: ObservableObject {
     }
 
     func stopForTermination() async {
+        await flushPendingMappingSave()
         await daemon.stop()
     }
     func quit() {

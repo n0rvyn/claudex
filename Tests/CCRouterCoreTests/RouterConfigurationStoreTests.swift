@@ -3,6 +3,26 @@ import Testing
 @testable import CCRouterCore
 
 struct RouterConfigurationStoreTests {
+    @Test func reopeningAnExistingAPIConfigurationDoesNotRewriteIt() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("config.json")
+        let environment = ["CC_ROUTER_CONFIG_PATH": path.path]
+        let store = RouterConfigurationStore(environment: environment)
+        let selected = try store.saveChecked(configuration: store.loadOrCreate().selectingUpstream(.openAIAPIKey))
+        var document = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any])
+        document["newerBuildRoutingMetadata"] = ["selectedModel": "fixture"]
+        let before = try JSONSerialization.data(withJSONObject: document, options: [.sortedKeys])
+        try before.write(to: path)
+
+        let reopened = RouterConfigurationStore(environment: environment).loadOrCreate()
+
+        #expect(reopened.upstreamMode == .openAIAPIKey)
+        #expect(reopened.inactiveRouting == selected.inactiveRouting)
+        #expect(reopened.gatewayAuthToken == selected.gatewayAuthToken)
+        #expect(try Data(contentsOf: path) == before)
+    }
+
     @Test
     func loadOrCreatePersistsGatewayToken() throws {
         let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

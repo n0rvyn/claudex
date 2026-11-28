@@ -37,7 +37,12 @@ public struct RouterConfigurationStore {
             }
             let normalized = normalizedConfiguration(from: decoded)
             stored = normalized
-            writeWarning = persist(configuration: normalized, to: storageURL)
+            // Only write when bootstrapping a token or migrating the old flat
+            // routes. Opening a current profile must leave its bytes intact.
+            let needsLegacyRouteMigration = decoded.upstreamMode == nil
+                && (decoded.executorModel != nil || decoded.advisorModel != nil)
+            writeWarning = decoded.gatewayAuthToken == nil || needsLegacyRouteMigration
+                ? persist(configuration: normalized, to: storageURL) : nil
         } else {
             let created = normalizedConfiguration(from: StoredConfiguration(
                 host: nil,
