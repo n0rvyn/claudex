@@ -1498,10 +1498,21 @@ extension AppModel {
         let route = ModelRoute(upstreamModel: state == "retired" ? "retired-model" : "gpt-6-luna", reasoningEffort: state == "unsupported" ? "ultra" : "low", textVerbosity: "low")
         let config = RouterConfiguration(host: "127.0.0.1", port: 4317, healthPath: "/health", messagesPath: "/v1/messages", countTokensPath: "/v1/messages/count_tokens", responsesURL: "https://api.openai.com/v1/responses", routingTable: ModelRoutingTable(rules: [], fallback: route, singleModelMode: false), advisorRoute: route, gatewayAuthToken: "fixture-only-not-a-credential", gatewayAuthHeader: "x-mb-token", subscriptionAuthFilePath: "/tmp/claudex-ui/fixture-auth-unused", configurationPath: "/tmp/claudex-ui/fixture-config-unused", configurationWarning: nil)
         let catalog = SIWCModelCatalog(directory: URL(fileURLWithPath: "/tmp/claudex-ui/catalog-fixture"), loader: { throw SIWCError.remote("Fixture catalog unavailable. Try refreshing.") })
-        let fixtureConfig = state == "apiKeyVerified" ? config.selectingUpstream(.openAIAPIKey) : config
+        let usesFixtureAPIKey = state == "apiKeyVerified" || state == "dashboardAPI"
+        let fixtureConfig = usesFixtureAPIKey ? config.selectingUpstream(.openAIAPIKey) : config
         let model = AppModel(configurationStore: storeFactory?(fixtureConfig) ?? PreviewConfigurationStore(fixtureConfig), modelCatalog: catalog, automaticallyLoadCatalog: false, offlinePreview: true)
         model.tracePath = "/tmp/claudex-ui/fixture-trace-unused"
         model.traffic = traffic
+        if state == "dashboardAPI", traffic == nil {
+            var sample = SIWCTrafficSnapshot()
+            sample.startedAt = Date().addingTimeInterval(-300)
+            sample.requests = 58; sample.errors = 4; sample.modelCalls = 66
+            sample.inputTokens = 5_200_000; sample.outputTokens = 100_000
+            sample.advisorTokens = 771_000; sample.usageReported = true
+            sample.buckets = [7, 14, 19, 12, 6]
+            sample.lastOutcome = "Last request completed"; sample.lastLatencyMilliseconds = 2400
+            model.traffic = sample
+        }
         model.authState = .ready; model.authText = "ChatGPT connected"; model.statusText = "Gateway paused"
         model.chatGPTAccounts = [SIWCAccountSummary(id: "demo-account", label: "Alex · Personal workspace", clientID: "fixture-client", active: true, authorized: true)]
         var json = """
@@ -1516,13 +1527,16 @@ extension AppModel {
         switch state {
         case "apiKeyEntry":
             model.upstreamPane = .openAIAPIKey
-        case "apiKeyVerified":
+        case "apiKeyVerified", "dashboardAPI":
             let apiCatalogJSON = """
             {"accountID":"openai-api:fixture","fetchedAt":\(Date().timeIntervalSinceReferenceDate),"models":[{"id":"gpt-6-luna","label":"gpt-6-luna","accountID":"openai-api:fixture","details":{"supported_reasoning_levels":[{"effort":"none"},{"effort":"low"}]}}]}
             """
             model.apiKeyAccountID = "openai-api:fixture"
             model.installCatalog(try! JSONDecoder().decode(SIWCModelCatalogSnapshot.self, from: Data(apiCatalogJSON.utf8)))
             model.authText = "OpenAI API key configured"
+            if state == "dashboardAPI" {
+                model.daemonState = "running"; model.statusText = "Gateway running"; model.activeRequestCount = 1
+            }
         case "signedOut": model.chatGPTAccounts = []; model.authState = .authorizationRequired; model.modelCatalogSnapshot = nil; model.availableChatGPTModels = []
         case "signingIn": model.chatGPTAccounts = []; model.authState = .authorizationRequired; model.modelCatalogSnapshot = nil; model.availableChatGPTModels = []; model.isSigningIn = true
         case "authError": model.chatGPTAccounts = []; model.authState = .authorizationRequired; model.modelCatalogSnapshot = nil; model.availableChatGPTModels = []; model.signInError = "Connection was interrupted. Connect ChatGPT to try again."
@@ -1540,15 +1554,10 @@ extension AppModel {
 
 // MARK: - Menu bar popover
 
-struct RecordedRequestTrend: Equatable {
-    init(buckets: [Int], available: Bool) { self.buckets = buckets; self.available = available }
-    let buckets: [Int]
-    let available: Bool
-}
-
 struct ContentView: View {
     @ObservedObject var model: AppModel
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private func showSettings(_ tab: SettingsTab) {
         model.settingsTab = tab
         openSettings()
@@ -1559,7 +1568,7 @@ struct ContentView: View {
             }?.makeKeyAndOrderFront(nil)
         }
     }
-    private var trend: RecordedRequestTrend { RecordedRequestTrend(buckets: model.traffic?.buckets ?? Array(repeating: 0, count: 5), available: model.traffic != nil) }
+
     private var trafficWindow: String {
         guard let start = model.traffic?.startedAt, Date().timeIntervalSince(start) < 300 else { return "Last 5 min" }
         return "Since " + start.formatted(date: .omitted, time: .shortened)
@@ -1575,101 +1584,173 @@ struct ContentView: View {
         if !model.daemonIsRunning, let value = model.savedRoutingCatalogError { return value }
         return nil
     }
+    private var requestTitle: String {
+        guard model.daemonIsRunning else { return "Not accepting requests" }
+        guard let count = model.activeRequestCount else { return "Active requests unavailable" }
+        switch count {
+        case 0: return "Idle"
+        case 1: return "1 active request"
+        default: return "\(count) active requests"
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if model.demoMode { DemoBanner(model: model) }
-            HStack(alignment: .center, spacing: 8) {
-                MBDot(state: error != nil ? .fault : (model.daemonIsRunning ? .live : .idle), size: 7)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.daemonIsRunning ? "Gateway running" : "Gateway paused").font(.system(size: 13, weight: .semibold))
-                    Text(model.activeRequestCount.map { $0 == 0 ? "Idle" : "\($0) active request\($0 == 1 ? "" : "s")" } ?? (model.daemonIsRunning ? "Active requests unavailable" : "Idle"))
-                        .font(MBFont.caption).foregroundStyle(MBColor.inkDim)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                MBDot(state: error != nil ? .fault : (model.daemonIsRunning ? .live : .idle), size: 8)
+                    .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.daemonIsRunning ? "Gateway running" : "Gateway paused")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text(model.billingSourceName).font(MBFont.caption).foregroundStyle(MBColor.inkDim)
                 }
-                Spacer(minLength: 8)
-                Button(model.daemonIsRunning ? "Pause" : "Start") { model.toggleDaemon() }
-                    .buttonStyle(.bordered).controlSize(.small).disabled(!model.canStartDaemon)
             }
+            requestCard
             if let error {
                 Label(error, systemImage: "exclamationmark.circle")
                     .font(MBFont.caption).foregroundStyle(MBColor.faultInk).lineLimit(2).help(error)
-            } else if let recordedError = model.recentErrorReasons.first {
-                Text("Last recorded error: " + recordedError).font(MBFont.caption)
-                    .foregroundStyle(MBColor.warnInk).lineLimit(2).help(recordedError)
-            }
-            Divider()
-            HStack {
-                Text("Requests/min").font(MBFont.caption).foregroundStyle(MBColor.inkDim)
-                Spacer()
-                Text(trafficWindow).font(MBFont.caption).foregroundStyle(MBColor.inkFaint)
-            }
-            RequestTrendLine(trend: trend).frame(height: 35)
-            HStack(alignment: .top, spacing: 12) {
-                PanelMetric(label: "Requests", value: model.traffic.map { number($0.requests) } ?? "—")
-                PanelMetric(label: "Tokens", value: model.traffic.map { $0.usageReported ? number($0.inputTokens + $0.outputTokens) + ($0.usageIncomplete ? "+" : "") : "—" } ?? "—")
-                    .help("Provider-reported input + output tokens in this window. Includes Advisor; + means some calls did not report usage. Not remaining plan quota.")
-                PanelMetric(label: "Errors", value: model.traffic.map { number($0.errors) } ?? "—", warning: (model.traffic?.errors ?? 0) > 0)
             }
             if let traffic = model.traffic {
-                HStack {
-                    Text("\(traffic.modelCalls) model calls")
-                    Spacer()
-                    if traffic.advisorTokens > 0 { Text("Advisor · " + number(traffic.advisorTokens) + " tokens") }
-                    else if let latency = traffic.lastLatencyMilliseconds { Text("Last · " + (Double(latency) / 1000).formatted(.number.precision(.fractionLength(1))) + " s") }
-                }.font(MBFont.caption).foregroundStyle(MBColor.inkDim).monospacedDigit()
+                trafficRow(traffic)
+                Divider().overlay(MBColor.rule)
+                usageRow(traffic)
+            } else {
+                Label("No traffic data yet", systemImage: "chart.bar.xaxis")
+                    .font(MBFont.caption).foregroundStyle(MBColor.inkDim)
+                    .padding(.vertical, 4)
             }
-            HStack {
+            actions
+        }
+        .font(MBFont.label).foregroundStyle(MBColor.ink).tint(MBColor.brand)
+        .padding(13).frame(width: 320).background(MBColor.paper)
+    }
+
+    private var requestCard: some View {
+        let isActive = model.daemonIsRunning && (model.activeRequestCount ?? 0) > 0
+        let traffic = model.traffic
+        let failed = traffic?.lastOutcome != nil && traffic?.lastOutcome == traffic?.lastError
+        let latency = traffic?.lastLatencyMilliseconds.map {
+            (Double($0) / 1000).formatted(.number.precision(.fractionLength(1))) + " s"
+        }
+        return MBCard(padding: 11, cornerRadius: 8, background: MBColor.paperAlt) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(requestTitle).font(.system(size: 13, weight: .medium))
+                    Text(traffic?.lastOutcome ?? "No recent result")
+                        .font(MBFont.caption).foregroundStyle(failed ? MBColor.warnInk : MBColor.inkDim)
+                }
                 Spacer(minLength: 0)
-                Button { showSettings(.diagnostics) } label: {
-                    Label("Activity", systemImage: "waveform.path")
+                if isActive {
+                    Image(systemName: "waveform").font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(PopoverTrafficBars.ink).accessibilityHidden(true)
+                } else if let latency {
+                    Text(latency).font(MBFont.caption).monospacedDigit().foregroundStyle(MBColor.inkDim)
+                        .accessibilityLabel("Last request: \(latency)")
                 }
-                Button { showSettings(.upstream) } label: {
-                    Label("Settings", systemImage: "gearshape")
-                }
-                Button("Quit", action: model.quit).keyboardShortcut("q")
-            }.buttonStyle(.borderless).controlSize(.small).font(MBFont.caption)
-        }
-        .font(MBFont.label).tint(MBColor.brand).padding(14).frame(width: 340).background(MBColor.paper)
-    }
-}
-
-private struct PanelMetric: View {
-    let label: String
-    let value: String
-    var warning = false
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(value).font(.system(size: 15, weight: .medium)).monospacedDigit()
-                .foregroundStyle(warning ? MBColor.warnInk : MBColor.ink)
-            Text(label).font(MBFont.caption).foregroundStyle(MBColor.inkDim)
-        }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-private struct RequestTrendLine: View {
-    let trend: RecordedRequestTrend
-    var body: some View {
-        if !trend.available {
-            HStack(spacing: 6) {
-                Image(systemName: "chart.xyaxis.line").foregroundStyle(MBColor.inkFaint)
-                Text("Trend unavailable · no request timestamps").font(MBFont.caption).foregroundStyle(MBColor.inkFaint)
-                Spacer()
             }
-        } else {
-            GeometryReader { geometry in
-                let maximum = max(1, trend.buckets.max() ?? 1)
-                Path { path in
-                    for (index, count) in trend.buckets.enumerated() {
-                        let point = CGPoint(x: CGFloat(index) * max(0, geometry.size.width - 80) / 4,
-                            y: geometry.size.height - 2 - CGFloat(count) / CGFloat(maximum) * (geometry.size.height - 4))
-                        if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
-                    }
-                }.stroke(MBColor.brand.opacity(0.65), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
-                HStack {
-                    Spacer()
-                    Text("Peak \(trend.buckets.max() ?? 0)/min").font(MBFont.caption).foregroundStyle(MBColor.inkDim)
-                }
-            }.accessibilityLabel("Recorded requests per minute over the last five minutes: " + trend.buckets.map(String.init).joined(separator: ", "))
+            .contentTransition(.opacity)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: requestTitle)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: traffic?.lastOutcome)
         }
+    }
+
+    private func trafficRow(_ traffic: SIWCTrafficSnapshot) -> some View {
+        HStack(alignment: .bottom, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(trafficWindow).font(MBFont.caption).foregroundStyle(MBColor.inkDim)
+                metric(number(traffic.requests), unit: "requests")
+            }
+            Spacer(minLength: 0)
+            PopoverTrafficBars(buckets: traffic.buckets)
+            Spacer(minLength: 0)
+            metric(number(traffic.errors), unit: "failed", ink: traffic.errors > 0 ? MBColor.warnInk : MBColor.inkDim)
+        }
+    }
+
+    private func usageRow(_ traffic: SIWCTrafficSnapshot) -> some View {
+        let tokens = number(traffic.inputTokens + traffic.outputTokens) + (traffic.usageIncomplete ? "+" : "")
+        return HStack(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading, spacing: 3) {
+                if traffic.usageReported {
+                    metric(tokens, unit: "tokens")
+                        .help("Provider-reported input + output tokens. Includes Advisor; + means some calls did not report usage. Not remaining plan quota.")
+                    if traffic.advisorTokens > 0 {
+                        Text("\(number(traffic.advisorTokens)) Advisor incl.")
+                            .font(MBFont.caption).foregroundStyle(MBColor.inkDim)
+                    }
+                } else {
+                    Text("Tokens not reported").font(MBFont.caption).foregroundStyle(MBColor.inkDim)
+                }
+            }
+            Spacer(minLength: 8)
+            metric(number(traffic.modelCalls), unit: "model calls")
+        }
+    }
+
+    private func metric(_ value: String, unit: String, ink: Color = MBColor.ink) -> some View {
+        let number = Text(value).font(.system(size: 15, weight: .semibold)).monospacedDigit()
+        let label = Text(unit).font(MBFont.caption)
+        return Text("\(number) \(label)").foregroundStyle(ink)
+    }
+
+    private var actions: some View {
+        let shape = RoundedRectangle(cornerRadius: 8)
+        return HStack(spacing: 0) {
+            actionButton("Activity") { showSettings(.diagnostics) }
+            actionDivider
+            actionButton("Settings") { showSettings(.upstream) }
+            actionDivider
+            actionButton(model.daemonIsRunning ? "Pause" : "Start") { model.toggleDaemon() }
+                .disabled(!model.canStartDaemon)
+            actionDivider
+            actionButton("Quit", action: model.quit).keyboardShortcut("q")
+        }
+        .buttonStyle(.borderless).controlSize(.small)
+        .background(MBColor.paperDim, in: shape)
+        .overlay { shape.strokeBorder(MBColor.rule, lineWidth: 1).allowsHitTesting(false) }
+        .accessibilityElement(children: .contain).accessibilityLabel("Gateway actions")
+    }
+
+    private var actionDivider: some View {
+        Rectangle().fill(MBColor.rule).frame(width: 1, height: 15).accessibilityHidden(true)
+    }
+
+    private func actionButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).font(MBFont.caption).lineLimit(1)
+                .frame(maxWidth: .infinity, minHeight: 27)
+                .contentShape(Rectangle())
+        }
+    }
+}
+
+private struct PopoverTrafficBars: View {
+    static let ink = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 112 / 255, green: 148 / 255, blue: 224 / 255, alpha: 1)
+            : NSColor(srgbRed: 51 / 255, green: 120 / 255, blue: 173 / 255, alpha: 1)
+    })
+
+    let buckets: [Int]
+
+    var body: some View {
+        let peak = max(1, buckets.max() ?? 1)
+        HStack(alignment: .bottom, spacing: 7) {
+            ForEach(buckets.indices, id: \.self) { index in
+                let count = buckets[index]
+                UnevenRoundedRectangle(topLeadingRadius: 3, topTrailingRadius: 3)
+                    .fill(Self.ink)
+                    .frame(width: 9, height: 24 * CGFloat(count) / CGFloat(peak))
+                    .help("\(count) requests in minute \(index + 1) of the window")
+            }
+        }
+        .padding(.horizontal, 4)
+        .frame(height: 24, alignment: .bottom)
+        .padding(.bottom, 1)
+        .overlay(alignment: .bottom) { Rectangle().fill(MBColor.rule).frame(height: 1) }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Requests per minute, oldest first: " + buckets.map(String.init).joined(separator: ", "))
     }
 }
 
