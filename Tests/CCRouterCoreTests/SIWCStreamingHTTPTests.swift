@@ -6,6 +6,7 @@ import Testing
 /// Uses the shipping HTTP server, URLSession byte parser and SIWC bridge.
 /// Only the upstream provider and credentials are synthetic; both listeners
 /// bind temporary loopback ports, never the user's active gateway port.
+@Suite(.serialized)
 struct SIWCStreamingHTTPTests {
     private actor UpstreamLifetime {
         var released = false
@@ -45,8 +46,12 @@ struct SIWCStreamingHTTPTests {
             }
         }
     }
-    @Test(arguments: ["completed-open", "failed-empty", "failed-partial", "advisor-failed"])
+    @Test(arguments: ["completed-open", "failed-empty", "failed-partial", "advisor-failed",
+                      "limited-stream", "limited-buffered", "limited-with-advisor", "limited-advisor-no-usage",
+                      "limited-advisor-output-only", "limited-tool", "filtered", "truncated"])
     func realHTTPStreamHasProtocolOutcome(_ mode: String) async throws {
+        let missingInputUsage = ["limited-advisor-no-usage", "limited-advisor-output-only"].contains(mode)
+        let acceptsTokenLimit = missingInputUsage || ["limited-stream", "limited-buffered", "limited-with-advisor"].contains(mode)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("siwc-stream-http-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let lifetime = UpstreamLifetime()
@@ -65,6 +70,21 @@ struct SIWCStreamingHTTPTests {
                 } else if mode == "completed-open" {
                     try await emit(#"{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"COMPLETE_HTTP_ANSWER"}]}}"#)
                     try await emit(#"{"type":"response.completed"}"#)
+                } else if acceptsTokenLimit || ["limited-tool", "filtered", "truncated"].contains(mode) {
+                    if mode == "limited-tool" {
+                        try await emit(#"{"type":"response.output_item.added","item":{"type":"function_call","id":"item","call_id":"call","namespace":"claude","name":"Read"}}"#)
+                        try await emit(#"{"type":"response.function_call_arguments.delta","item_id":"item","delta":"{"}"#)
+                    } else {
+                        try await emit(#"{"type":"response.output_text.delta","delta":"PARTIAL_HTTP_ANSWER"}"#)
+                    }
+                    if mode == "truncated" { return }
+                    let reason = mode == "filtered" ? "content_filter" : "max_output_tokens"
+                    let usage = switch mode {
+                    case "limited-advisor-no-usage": "null"
+                    case "limited-advisor-output-only": #"{"output_tokens":3}"#
+                    default: #"{"input_tokens":7,"output_tokens":3}"#
+                    }
+                    try await emit(#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"\#(reason)"},"usage":\#(usage)}}"#)
                 } else {
                     if mode == "failed-partial" { try await emit(#"{"type":"response.output_text.delta","delta":"PARTIAL_HTTP_ANSWER"}"#) }
                     try await emit(#"{"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}}"#)
@@ -90,8 +110,14 @@ struct SIWCStreamingHTTPTests {
         wire.httpMethod = "POST"
         wire.setValue("application/json", forHTTPHeaderField: "Content-Type")
         wire.setValue("isolated-http-fixture", forHTTPHeaderField: "X-Claude-Code-Session-Id")
-        let tools = mode == "advisor-failed" ? #", "tools":[{"type":"advisor_20260301","name":"advisor","model":"fixture"}]"# : ""
-        wire.httpBody = Data((#"{"model":"fixture","stream":true,"messages":[{"role":"user","content":"fixture"}]"# + tools + "}").utf8)
+        var tools = ""
+        if missingInputUsage || ["advisor-failed", "limited-with-advisor"].contains(mode) {
+            tools = #", "tools":[{"type":"advisor_20260301","name":"advisor","model":"fixture"}]"#
+        } else if mode == "limited-tool" {
+            tools = #", "tools":[{"name":"Read","input_schema":{"type":"object"}}]"#
+        }
+        let buffered = mode == "limited-buffered" || missingInputUsage
+        wire.httpBody = Data((#"{"model":"fixture","stream":\#(!buffered),"messages":[{"role":"user","content":"fixture"}]"# + tools + "}").utf8)
         let (bytes, response) = try await URLSession.shared.data(for: wire)
         #expect((response as? HTTPURLResponse)?.statusCode == 200)
         let text = String(decoding: bytes, as: UTF8.self)
@@ -99,6 +125,32 @@ struct SIWCStreamingHTTPTests {
             #expect(text.contains("COMPLETE_HTTP_ANSWER"))
             #expect(text.contains("event: message_stop"))
             #expect(!text.contains("event: error"))
+        } else if acceptsTokenLimit {
+            if buffered {
+                let message = try JSONDecoder().decode(JSONObject.self, from: bytes)
+                #expect(message.string("stop_reason") == "max_tokens")
+                #expect(message.array("content")?.first?.objectValue?.string("text") == "PARTIAL_HTTP_ANSWER")
+                #expect(message.object("usage")?["input_tokens"]?.intValue == (missingInputUsage ? 1 : 7))
+                #expect(message.object("usage")?["output_tokens"]?.intValue == (mode == "limited-advisor-no-usage" ? 0 : 3))
+            } else {
+                #expect(text.contains("PARTIAL_HTTP_ANSWER"))
+                #expect(text.contains(#""stop_reason":"max_tokens""#))
+                #expect(text.contains("event: content_block_stop"))
+                #expect(text.contains("event: message_stop"))
+                #expect(!text.contains("event: error"))
+            }
+            let traffic = await bridge.trafficSnapshot()
+            #expect(traffic.successes == 1)
+            #expect(traffic.errors == 0)
+            #expect(traffic.modelCalls == 1)
+            #expect(traffic.usageIncomplete == missingInputUsage)
+            #expect(traffic.inputTokens == (missingInputUsage ? 0 : 7))
+            #expect(traffic.outputTokens == (missingInputUsage ? 0 : 3))
+        } else if ["limited-tool", "filtered", "truncated"].contains(mode) {
+            #expect(text.contains("event: error"))
+            #expect(!text.contains("event: message_stop"))
+            #expect(!text.contains("event: message_delta"))
+            if mode == "limited-tool" { #expect(!text.contains("event: content_block_stop")) }
         } else {
             #expect(text.contains("event: error"))
             #expect(text.contains("subscription_sharing_usage_limit_exceeded"))

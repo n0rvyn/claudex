@@ -175,7 +175,8 @@ struct TrafficResponsesClient: ResponsesStreamingClient {
                 do {
                     for try await event in stream {
                         try Task.checkCancellation()
-                        if event.string("type") == "response.completed", !terminal {
+                        if !terminal, event.string("type") == "response.completed" ||
+                            (role == "executor" && ResponsesClient.isOutputTokenLimit(event)) {
                             terminal = true
                             await traffic.callFinished(id: id, role: role, started: started, usage: event.object("response")?.object("usage"), failed: false)
                         }

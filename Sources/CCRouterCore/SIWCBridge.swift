@@ -142,7 +142,7 @@ public actor SIWCBridge {
                     return try HTTPResponse.json(value: JSONObject.from([
                         "id": .string("msg_" + UUID().uuidString), "type": .string("message"), "role": .string("assistant"),
                         "model": .string(input.model), "content": .array(blocks.assistant.map(JSONValue.object)),
-                        "stop_reason": .string(blocks.hasTools ? "tool_use" : "end_turn"), "stop_sequence": .null,
+                        "stop_reason": .string(blocks.stopReason.wireValue), "stop_sequence": .null,
                         "usage": .object(JSONObject.from(["input_tokens": .number(Double(blocks.inputTokens)), "output_tokens": .number(Double(blocks.outputTokens))]))
                     ]))
                 } catch { await client.cancelRequest(leaseID); inflight.removeValue(forKey: key); throw error }
@@ -512,7 +512,8 @@ public actor SIWCBridge {
         return items
     }
     private struct Result: Sendable {
-        var raw: [JSONValue] = [], assistant: [JSONObject] = [], hasTools = false, inputTokens = 0, outputTokens = 0
+        var raw: [JSONValue] = [], assistant: [JSONObject] = [], inputTokens = 0, outputTokens = 0
+        var stopReason: AnthropicSSEEncoder.StopReasonHint = .endTurn
     }
     private func run(stream: AsyncThrowingStream<JSONObject, Error>, writer: any HTTPBodyWriter, inputTokens: Int, model: String, allowedTools: Set<String>, beforeFinish: @Sendable (Result) async throws -> Void) async throws -> Result {
         try Task.checkCancellation()
@@ -589,7 +590,7 @@ public actor SIWCBridge {
                         try await encoder.emitToolUseBlock(id: id, name: name, argumentsJSON: json)
                         callOrder[id] = encoder.blockIndex
                     }
-                    result.hasTools = true
+                    result.stopReason = .toolUse
                     assistantBlocks[callOrder[id]!] = JSONObject.from(["type": .string("tool_use"), "id": .string(id), "name": .string(name), "input": .object(arguments)])
                 } else if item.string("type") == "message" {
                     let finalText = (item.array("content") ?? []).compactMap { $0.objectValue?.string("text") ?? $0.objectValue?.string("refusal") }.joined()
@@ -605,14 +606,20 @@ public actor SIWCBridge {
                     throw SIWCError.unsupported("native web_search result conversion")
                 }
 
-            case "response.completed":
+            case "response.completed", "response.incomplete":
+                if type == "response.incomplete" {
+                    guard ResponsesClient.isOutputTokenLimit(event), toolBlocks.isEmpty, result.stopReason != .toolUse else {
+                        throw Self.upstreamStreamFailure(event)
+                    }
+                    result.stopReason = .maxTokens
+                }
                 completed = true
                 if let usage = event.object("response")?.object("usage") {
                     result.inputTokens = usage["input_tokens"]?.intValue ?? inputTokens
                     result.outputTokens = usage["output_tokens"]?.intValue ?? 0
                 }
                 break eventLoop
-            case "response.failed", "response.incomplete", "error":
+            case "response.failed", "error":
                 throw Self.upstreamStreamFailure(event)
             default: break
             }
@@ -622,10 +629,12 @@ public actor SIWCBridge {
         if !text.isEmpty, let index = textIndex { assistantBlocks[index] = JSONObject.from(["type": .string("text"), "text": .string(text)]) }
         result.assistant = assistantBlocks.sorted { $0.key < $1.key }.map { $0.value }
         try Task.checkCancellation()
-        try await beforeFinish(result)
+        // A truncated message can contain text that never received output_item.done.
+        // Encode Claude's visible transcript on the next request instead of saving partial provider output.
+        if result.stopReason != .maxTokens { try await beforeFinish(result) }
         encoder.updateFinalOutputTokens(result.outputTokens)
         encoder.updateFinalInputTokens(result.inputTokens)
-        try await encoder.finish(stopReasonHint: result.hasTools ? .toolUse : .endTurn)
+        try await encoder.finish(stopReasonHint: result.stopReason)
         return result
     }
     static func upstreamStreamFailure(_ event: JSONObject) -> SIWCError {

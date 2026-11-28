@@ -23,7 +23,17 @@ final class AnthropicSSEEncoder: @unchecked Sendable {
     private var finalInputTokens: Int?
 
     enum BlockKind: Equatable { case text, toolUse, serverToolUse, advisorToolResult, webSearchToolResult, thinking }
-    enum StopReasonHint { case endTurn, toolUse, advisor }
+    enum StopReasonHint: Sendable {
+        case endTurn, toolUse, advisor, maxTokens
+
+        var wireValue: String {
+            switch self {
+            case .endTurn, .advisor: "end_turn"
+            case .toolUse: "tool_use"
+            case .maxTokens: "max_tokens"
+            }
+        }
+    }
 
     init(anthropicModel: String, writer: HTTPBodyWriter, encoder: JSONEncoder = JSONEncoder()) {
         self.anthropicModel = anthropicModel
@@ -287,19 +297,12 @@ final class AnthropicSSEEncoder: @unchecked Sendable {
     func finish(stopReasonHint: StopReasonHint) async throws {
         try await closeOpenBlock()
 
-        let stopReason: String
-        switch stopReasonHint {
-        case .endTurn:  stopReason = "end_turn"
-        case .toolUse:  stopReason = "tool_use"
-        case .advisor:  stopReason = "end_turn"
-        }
-
         var usage = JSONObject.from(["output_tokens": .number(Double(max(1, finalOutputTokens)))])
         if let finalInputTokens { usage["input_tokens"] = .number(Double(finalInputTokens)) }
         try await send(event: "message_delta", data: JSONObject.from([
             "type": .string("message_delta"),
             "delta": .object(JSONObject.from([
-                "stop_reason": .string(stopReason),
+                "stop_reason": .string(stopReasonHint.wireValue),
                 "stop_sequence": .null,
             ])),
             "usage": .object(usage),

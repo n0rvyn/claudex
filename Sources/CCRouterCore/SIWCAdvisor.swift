@@ -62,7 +62,28 @@ struct SIWCAdvisor: Sendable {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    var stream = initial, executor = payload, uses = 0, inputTokens = 0, outputTokens = 0
+                    var stream = initial, executor = payload, uses = 0
+                    let usageFields = ["input_tokens", "output_tokens"]
+                    var usageTotals = JSONObject.from(["input_tokens": .number(0), "output_tokens": .number(0)])
+                    func recordUsage(from event: JSONObject) {
+                        let usage = event.object("response")?.object("usage")
+                        // Once a call omits a field, later counts cannot make that total complete.
+                        for field in usageFields {
+                            guard case .number(let total)? = usageTotals[field] else { continue }
+                            guard case .number(let count)? = usage?[field], Int(exactly: total + count) != nil else {
+                                usageTotals[field] = nil
+                                continue
+                            }
+                            usageTotals[field] = .number(total + count)
+                        }
+                    }
+                    func terminalWithUsage(_ terminal: JSONObject) -> JSONObject {
+                        var terminal = terminal
+                        var response = terminal.object("response") ?? JSONObject()
+                        response["usage"] = usageTotals.values.isEmpty ? nil : .object(usageTotals)
+                        terminal["response"] = .object(response)
+                        return terminal
+                    }
                     while true {
                         var raw: [JSONValue] = [], advisors: [JSONObject] = [], clientCalls = false, completed: JSONObject?
                         var advisorIDs: Set<String> = [], partial: [String: String] = [:]
@@ -88,20 +109,21 @@ struct SIWCAdvisor: Sendable {
                                 }
                                 if item.string("type") == "function_call" { clientCalls = true }
                             }
-                            if event.string("type") == "response.completed" { completed = event; break }
+                            if event.string("type") == "response.completed" ||
+                                (ResponsesClient.isOutputTokenLimit(event) && advisorIDs.isEmpty && advisors.isEmpty && !clientCalls) {
+                                completed = event
+                                break
+                            }
                             if ["response.failed", "response.incomplete", "error"].contains(event.string("type") ?? "") {
                                 throw SIWCBridge.upstreamStreamFailure(event)
                             }
                             continuation.yield(event)
                         }
                         try Task.checkCancellation()
-                        guard var terminal = completed else { throw SIWCError.remote("interrupted_advisor_executor_stream") }
-                        let usage = terminal.object("response")?.object("usage")
-                        inputTokens += usage?["input_tokens"]?.intValue ?? 0; outputTokens += usage?["output_tokens"]?.intValue ?? 0
+                        guard let terminal = completed else { throw SIWCError.remote("interrupted_advisor_executor_stream") }
+                        recordUsage(from: terminal)
                         if advisors.isEmpty {
-                            var response = terminal.object("response") ?? JSONObject()
-                            response["usage"] = .object(JSONObject.from(["input_tokens": .number(Double(inputTokens)), "output_tokens": .number(Double(outputTokens))])); terminal["response"] = .object(response)
-                            continuation.yield(terminal); break
+                            continuation.yield(terminalWithUsage(terminal)); break
                         }
                         var results: [JSONValue] = []
                         for call in advisors {
@@ -124,8 +146,7 @@ struct SIWCAdvisor: Sendable {
                                         if item.string("type") == "message" { finalText += (item.array("content") ?? []).compactMap { $0.objectValue?.string("text") }.joined() }
                                     case "response.completed":
                                         done = true
-                                        inputTokens += event.object("response")?.object("usage")?["input_tokens"]?.intValue ?? 0
-                                        outputTokens += event.object("response")?.object("usage")?["output_tokens"]?.intValue ?? 0
+                                        recordUsage(from: event)
                                         break reviewEvents
                                     case "response.failed", "response.incomplete", "error": throw SIWCBridge.upstreamStreamFailure(event)
                                     default: break
@@ -142,9 +163,7 @@ struct SIWCAdvisor: Sendable {
                             results.append(.object(JSONObject.from(["type": .string("function_call_output"), "call_id": .string(id), "output": .string(error ? "Advisor max_uses exceeded." : text)])))
                         }
                         if clientCalls {
-                            var response = terminal.object("response") ?? JSONObject()
-                            response["usage"] = .object(JSONObject.from(["input_tokens": .number(Double(inputTokens)), "output_tokens": .number(Double(outputTokens))])); terminal["response"] = .object(response)
-                            continuation.yield(terminal); break
+                            continuation.yield(terminalWithUsage(terminal)); break
                         }
                         executor["input"] = .array((executor.array("input") ?? []) + raw + results)
                         try Task.checkCancellation()

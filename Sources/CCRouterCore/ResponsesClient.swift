@@ -96,6 +96,11 @@ public actor ResponsesClient {
         }
     }
 
+    static func isOutputTokenLimit(_ event: JSONObject) -> Bool {
+        event.string("type") == "response.incomplete"
+            && event.object("response")?.object("incomplete_details")?.string("reason") == "max_output_tokens"
+    }
+
     /// Foundation AsyncBytes.lines drops empty lines on macOS. SSE frame boundaries
     /// therefore must be decoded from bytes rather than that convenience sequence.
     internal static func parseStrictSSEBytes<S: AsyncSequence & Sendable>(_ bytes: S,
