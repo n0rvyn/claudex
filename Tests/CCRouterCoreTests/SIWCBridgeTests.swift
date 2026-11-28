@@ -218,9 +218,12 @@ struct SIWCBridgeTests {
         #expect(await bridge.trafficSnapshot().errors == 0)
     }
 
-    @Test func advisorRunsToolFreeAndExecutorResumesWithinOneClaudeMessage() async throws {
+    @Test(arguments: ["", "low"])
+    func advisorRunsToolFreeAndExecutorResumesWithinOneClaudeMessage(_ verbosity: String) async throws {
         let client = SIWCFixtureClient([[done(advisorCall()), usageDone(10, 2)], [done(message("Review the file first.")), usageDone(20, 3)], [done(call("read_after_advice", itemID: "read_item")), usageDone(30, 4)], [done(message("Final answer")), completed]])
         let bridge = SIWCBridge(configuration: config(), auth: SIWCFixtureAuth(), client: client, replayStore: isolatedReplay())
+        let advisor = ModelRoute(upstreamModel: "advisor-fixture", reasoningEffort: "low", textVerbosity: verbosity)
+        await bridge.updateRouting(table: config().routingTable, advisorRoute: advisor)
         let writer = SIWCFixtureWriter()
         let history = #"[{"role":"user","content":"Check the file"}]"#
         try await consume(bridge.handleMessages(request(history, tools: advisorTools)), writer)
@@ -234,6 +237,13 @@ struct SIWCBridgeTests {
         #expect(text.contains("\"output_tokens\":9"))
         let review = await client.payload(1)
         #expect(review.array("tools")?.isEmpty == true)
+        #expect(review.string("model") == advisor.upstreamModel)
+        #expect(review.object("reasoning")?.string("effort") == advisor.reasoningEffort)
+        if verbosity.isEmpty {
+            #expect(review["text"] == nil)
+        } else {
+            #expect(review.object("text")?.string("verbosity") == verbosity)
+        }
         let resumed = await client.payload(2)
         #expect(resumed.array("input")?.contains { $0.objectValue?.string("type") == "function_call_output" && $0.objectValue?.string("output") == "Review the file first." } == true)
         let events = text.split(separator: "\n").filter { $0.hasPrefix("data: ") }.compactMap { try? JSONDecoder().decode(JSONObject.self, from: Data($0.dropFirst(6).utf8)) }
@@ -290,7 +300,7 @@ struct SIWCBridgeTests {
         try Data("OFFLINE_READ_MARKER\n".utf8).write(to: file)
         let read = call("installed_read", itemID: "installed_read_item", arguments: "{\"file_path\":\"" + file.path + "\"}")
         let client = SIWCFixtureClient([[done(advisorCall()), completed], [done(message("Read the requested file.")), completed], [done(read), completed], [done(message("OFFLINE_READ_MARKER")), completed]])
-        let configuration = RouterConfiguration(host: "127.0.0.1", port: 14319, healthPath: "/health", messagesPath: "/v1/messages", countTokensPath: "/v1/messages/count_tokens", responsesURL: "https://fixture.invalid", routingTable: ModelRoutingTable(rules: [], fallback: Self.route), advisorRoute: ModelRoute(upstreamModel: "advisor-fixture", reasoningEffort: "low", textVerbosity: "low"), gatewayAuthToken: "offline-fixture", gatewayAuthHeader: "x-mb-token", subscriptionAuthFilePath: directory.appendingPathComponent("unused").path, configurationPath: directory.appendingPathComponent("config.json").path, configurationWarning: nil)
+        let configuration = RouterConfiguration(host: "127.0.0.1", port: 14319, healthPath: "/health", messagesPath: "/v1/messages", countTokensPath: "/v1/messages/count_tokens", responsesURL: "https://fixture.invalid", routingTable: ModelRoutingTable(rules: [], fallback: Self.route), advisorRoute: ModelRoute(upstreamModel: "advisor-fixture", reasoningEffort: "low", textVerbosity: ""), gatewayAuthToken: "offline-fixture", gatewayAuthHeader: "x-mb-token", subscriptionAuthFilePath: directory.appendingPathComponent("unused").path, configurationPath: directory.appendingPathComponent("config.json").path, configurationWarning: nil)
         let bridge = SIWCBridge(configuration: configuration, auth: SIWCFixtureAuth(), client: client, replayStore: SIWCReplayStore(directory: directory.appendingPathComponent("Replay")))
         let server = LocalHTTPServer(configuration: configuration) { request in
             guard LocalGatewayAuthorization.providedToken(from: request.headers) == "offline-fixture" else { return SIWCBridge.error(SIWCError.permissionRequired, status: 401) }
@@ -312,6 +322,9 @@ struct SIWCBridgeTests {
         #expect(text.contains("OFFLINE_READ_MARKER"))
         #expect(text.contains("tool_result"))
         #expect(await client.calls == 4, Comment(rawValue: text))
+        if await client.calls >= 2 {
+            #expect(await client.payload(1)["text"] == nil)
+        }
     }
     @Test func advisorAndReadTogetherDoNotResumeUntilClaudeReturnsRead() async throws {
         let client = SIWCFixtureClient([[done(advisorCall()), done(call("mixed_read", itemID: "mixed_item")), completed], [done(message("Advice")), completed]])
